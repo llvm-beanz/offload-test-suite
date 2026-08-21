@@ -479,6 +479,9 @@ setDeviceFeatures(config, target_device, HLSLCompiler)
 if "llvmpipe" in target_device.get("Description", "").lower():
     config.available_features.add("Lavapipe")
 
+if "feme" in target_device.get("Description", "").lower():
+    config.available_features.add("FeMe")
+
 # Expose the host CPU architecture so tests can gate on it (e.g. XFAIL a test
 # only when running on an ARM host).
 host_machine = platform.machine().lower()
