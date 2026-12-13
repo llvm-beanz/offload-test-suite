@@ -102,7 +102,5 @@ DescriptorSets:
 # REQUIRES: goldenimage
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
-# This finite 16-million-pixel workload needs more than the CPU ICD's default
-# host-wait budget; do not increase the driver's default for ordinary tests.
-# RUN: env FEME_VULKAN_SAFETY_NET_TIMEOUT_MS=120000 %offloader %t/pipeline.yaml %t.o -r Tex -o %t/output.png
+# RUN: %offloader %t/pipeline.yaml %t.o -r Tex -o %t/output.png
 # RUN: imgdiff %t/output.png %goldenimage_dir/hlsl/Basic/Mandelbrot.png -rules %t/rules.yaml
