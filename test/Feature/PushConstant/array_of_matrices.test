@@ -74,7 +74,7 @@ DescriptorSets:
 # XFAIL: Clang
 #   Clang: matrices support missing.
 #
-# XFAIL: DXC
+# XFAIL: DXC && !FeMe
 #   DXC observed output: [ 1, 3, 2, 4, 5, 7, 6, 8 ]
 #   Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/8080
 
