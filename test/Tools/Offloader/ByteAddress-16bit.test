@@ -21,27 +21,27 @@ Buffers:
   - Name: In0
     Format: UInt16
     Stride: 2
-    Data: [0x1234]
+    Data: [0x1234, 0]
   - Name: In1
     Format: UInt16
     Stride: 2
-    Data: [0, 0, 0, 0, 0x1234]
+    Data: [0, 0, 0, 0, 0x1234, 0]
   - Name: Out0
     Format: UInt16
     Stride: 2
-    FillSize: 2
+    FillSize: 4
   - Name: Out1
     Format: UInt16
     Stride: 2
-    FillSize: 10
+    FillSize: 12
   - Name: ExpectedOut0
     Format: UInt16
     Stride: 2
-    Data: [0x1234]
+    Data: [0x1234, 0]
   - Name: ExpectedOut1
     Format: UInt16
     Stride: 2
-    Data: [0, 0, 0, 0, 0x1234]
+    Data: [0, 0, 0, 0, 0x1234, 0]
 Results:
   - Result: Test
     Rule: BufferExact
@@ -85,6 +85,9 @@ DescriptorSets:
 #--- end
 
 # REQUIRES: Int16
+
+# Byte-address storage is word-sized even when the shader accesses 16 bits.
+# Keep each descriptor range large enough for DXC's 32-bit load/store lowering.
 
 # Bug: https://github.com/llvm/offload-test-suite/issues/1554
 # XFAIL: Lavapipe && DXC
