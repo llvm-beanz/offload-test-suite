@@ -93,8 +93,7 @@ Results:
 # Unimplemented https://github.com/llvm/llvm-project/issues/99110
 # XFAIL: Clang
 
-# DXC's SPIR-V backend emits InterpolateAt* on 16-bit floats, which is
-# invalid SPIR-V.
+# Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9180
 # XFAIL: DXC && Vulkan
 
 # Bug: https://github.com/llvm/offload-test-suite/issues/1769

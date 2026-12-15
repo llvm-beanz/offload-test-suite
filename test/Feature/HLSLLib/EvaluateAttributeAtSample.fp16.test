@@ -1,0 +1,117 @@
+#--- vertex.hlsl
+struct VSOutput {
+  float4 Pos : SV_Position;
+  half X : ATTR0;
+  sample float P : PIXEL;
+};
+
+VSOutput main(float2 Position : POSITION) {
+  VSOutput O;
+  O.Pos = float4(Position, 0, 1);
+  // Pixel x coordinate of this vertex in the 1x1 render target.
+  O.X = (half)((Position.x + 1) / 2);
+  O.P = (Position.x + 1) / 2;
+  return O;
+}
+
+#--- pixel.hlsl
+struct PSInput {
+  float4 Pos : SV_Position;
+  uint SampleIndex : SV_SampleIndex;
+  half X : ATTR0;
+  // The pixel x coordinate at this sample's position.
+  sample float P : PIXEL;
+};
+
+// The half result is widened to float (exact) so the buffer stays 32-bit.
+RWStructuredBuffer<float> Out : register(u0);
+RWStructuredBuffer<float> Ref : register(u1);
+
+float4 main(PSInput I) : SV_Target {
+  // Evaluate at the next sample; Ref holds each sample's own x position.
+  uint J = (I.SampleIndex + 1) % 4;
+  Out[J] = EvaluateAttributeAtSample(I.X, J);
+  Ref[I.SampleIndex] = I.P;
+  return 0;
+}
+
+#--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: main
+  - Stage: Pixel
+    Entry: main
+Buffers:
+  # Covers the whole pixel.
+  - Name: VertexData
+    Format: Float32
+    Stride: 8
+    Data: [-1, -1, 3, -1, -1, 3]
+  - Name: RenderTarget
+    Format: Float32
+    Channels: 4
+    FillSize: 16
+    OutputProps:
+      Height: 1
+      Width: 1
+      Depth: 1
+  - Name: Out
+    Format: Float32
+    Stride: 4
+    FillSize: 16
+    FillValue: 100 # Any value the shader does not write fails.
+  - Name: Ref
+    Format: Float32
+    Stride: 4
+    FillSize: 16
+    FillValue: 200 # Differs from Out, so a missed write fails.
+Bindings:
+  VertexBuffer: VertexData
+  VertexAttributes:
+    - Format: Float32
+      Channels: 2
+      Offset: 0
+      Name: POSITION
+  RenderTarget: RenderTarget
+  SampleCount: 4
+DescriptorSets:
+  - Resources:
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Ref
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+Results:
+  - Result: Evaluate
+    Rule: BufferFloatEpsilon
+    Epsilon: 0.001
+    Actual: Out
+    Expected: Ref
+...
+#--- end
+
+# Unimplemented https://github.com/llvm/llvm-project/issues/99109
+# XFAIL: Clang
+
+# Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9180
+# XFAIL: DXC && Vulkan
+
+# Bug: https://github.com/llvm/offload-test-suite/issues/1769
+# XFAIL: NV && DirectX
+
+# REQUIRES: Half && SampleRateShading && (!Vulkan || VulkanStorageInputOutput16)
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T vs_6_2 -enable-16bit-types -Fo %t-vertex.o %t/vertex.hlsl
+# RUN: %dxc_target -T ps_6_2 -enable-16bit-types -Fo %t-pixel.o %t/pixel.hlsl
+# RUN: %offloader %t/pipeline.yaml %t-vertex.o %t-pixel.o

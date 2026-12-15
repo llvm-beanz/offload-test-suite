@@ -1,0 +1,161 @@
+#--- vertex.hlsl
+struct VSOutput {
+  float4 Pos : SV_Position;
+  float3x2 M32 : MATA;
+  float2x4 M24 : MATB;
+  float3x1 M31 : MATC;
+  float4x4 M44 : MATD;
+  sample float2 P : PIXEL;
+};
+
+VSOutput main(float2 Position : POSITION) {
+  // Pixel coordinate of this vertex in the 1x1 render target.
+  float2 P = float2(Position.x + 1, 1 - Position.y) / 2;
+  VSOutput O;
+  O.Pos = float4(Position, 0, 1);
+  O.M32 = float3x2(P, P, P) + float3x2(1, 2, 3, 4, 5, 6);
+  O.M24 = float2x4(P.xyxy, P.xyxy) + float2x4(7, 8, 9, 10, 11, 12, 13, 14);
+  O.M31 = float3x1(P.x, P.x, P.x) + float3x1(15, 16, 17);
+  O.M44 = float4x4(P.xyxy, P.xyxy, P.xyxy, P.xyxy) +
+          float4x4(18, 19, 20, 21, 22, 23, 24, 25,
+                   26, 27, 28, 29, 30, 31, 32, 33);
+  O.P = P;
+  return O;
+}
+
+#--- pixel.hlsl
+struct PSInput {
+  float4 Pos : SV_Position;
+  uint SampleIndex : SV_SampleIndex;
+  float3x2 M32 : MATA;
+  float2x4 M24 : MATB;
+  float3x1 M31 : MATC;
+  float4x4 M44 : MATD;
+  sample float2 P : PIXEL;
+};
+
+RWStructuredBuffer<float4> Out : register(u0);
+RWStructuredBuffer<float4> Ref : register(u1);
+
+void Store(RWStructuredBuffer<float4> B, uint Base, float3x2 M32, float2x4 M24,
+           float3x1 M31, float4x4 M44) {
+  B[Base + 0] = float4(M32[0], 0, 0);
+  B[Base + 1] = float4(M32[1], 0, 0);
+  B[Base + 2] = float4(M32[2], 0, 0);
+  B[Base + 3] = M24[0];
+  B[Base + 4] = M24[1];
+  B[Base + 5] = float4(M31[0], 0, 0, 0);
+  B[Base + 6] = float4(M31[1], 0, 0, 0);
+  B[Base + 7] = float4(M31[2], 0, 0, 0);
+  B[Base + 8] = M44[0];
+  B[Base + 9] = M44[1];
+  B[Base + 10] = M44[2];
+  B[Base + 11] = M44[3];
+}
+
+float4 main(PSInput I) : SV_Target {
+  // Each sample evaluates the attributes at the next sample.
+  uint J = (I.SampleIndex + 1) % 4;
+  Store(Out, J * 12, EvaluateAttributeAtSample(I.M32, J),
+        EvaluateAttributeAtSample(I.M24, J),
+        EvaluateAttributeAtSample(I.M31, J),
+        EvaluateAttributeAtSample(I.M44, J));
+
+  // Each sample writes the attribute values at its own sample position.
+  float2 Q = I.P;
+  Store(Ref, I.SampleIndex * 12,
+        float3x2(Q, Q, Q) + float3x2(1, 2, 3, 4, 5, 6),
+        float2x4(Q.xyxy, Q.xyxy) + float2x4(7, 8, 9, 10, 11, 12, 13, 14),
+        float3x1(Q.x, Q.x, Q.x) + float3x1(15, 16, 17),
+        float4x4(Q.xyxy, Q.xyxy, Q.xyxy, Q.xyxy) +
+            float4x4(18, 19, 20, 21, 22, 23, 24, 25,
+                     26, 27, 28, 29, 30, 31, 32, 33));
+  return 0;
+}
+
+#--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: main
+  - Stage: Pixel
+    Entry: main
+Buffers:
+  # Covers the whole pixel.
+  - Name: VertexData
+    Format: Float32
+    Stride: 8
+    Data: [-1, -1, 3, -1, -1, 3]
+  - Name: RenderTarget
+    Format: Float32
+    Channels: 4
+    FillSize: 16
+    OutputProps:
+      Height: 1
+      Width: 1
+      Depth: 1
+  - Name: Out
+    Format: Float32
+    Stride: 16
+    FillSize: 768
+    FillValue: 100 # Any value the shader does not write fails.
+  - Name: Ref
+    Format: Float32
+    Stride: 16
+    FillSize: 768
+    FillValue: 200 # Differs from Out, so a missed write fails.
+Bindings:
+  VertexBuffer: VertexData
+  VertexAttributes:
+    - Format: Float32
+      Channels: 2
+      Offset: 0
+      Name: POSITION
+  RenderTarget: RenderTarget
+  SampleCount: 4
+DescriptorSets:
+  - Resources:
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Ref
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+Results:
+  - Result: Evaluate
+    Rule: BufferFloatEpsilon
+    Epsilon: 0.0001
+    Actual: Out
+    Expected: Ref
+...
+#--- end
+
+# SV_SampleIndex makes the shader run per sample. Sample locations are not
+# portable, so each sample writes the values at its own position, read from a
+# sample-interpolated attribute, to Ref, and evaluates the attributes at the
+# next sample into Out. The 4x sample positions are distinct, so returning the
+# plain input (the value at the current sample) fails.
+
+# A constant-folded matrix is not applicable: the argument must be a pixel
+# shader input.
+
+# Unimplemented https://github.com/llvm/llvm-project/issues/99109
+# XFAIL: Clang
+
+# Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9181
+# XFAIL: DXC && Vulkan
+
+# REQUIRES: SampleRateShading
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T vs_6_0 -Fo %t-vertex.o %t/vertex.hlsl
+# RUN: %dxc_target -T ps_6_0 -Fo %t-pixel.o %t/pixel.hlsl
+# RUN: %offloader %t/pipeline.yaml %t-vertex.o %t-pixel.o

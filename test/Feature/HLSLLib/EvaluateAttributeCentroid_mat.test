@@ -199,8 +199,7 @@ Results:
 # Unimplemented https://github.com/llvm/llvm-project/issues/99110
 # XFAIL: Clang
 
-# DXC's SPIR-V backend emits InterpolateAt* on matrices, which is invalid
-# SPIR-V.
+# Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9181
 # XFAIL: DXC && Vulkan
 
 # REQUIRES: SampleRateShading
