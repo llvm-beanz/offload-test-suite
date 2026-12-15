@@ -1,5 +1,8 @@
 # REQUIRES: Double && WaveMultiPrefix
 
+# https://github.com/llvm/offload-test-suite/issues/1792
+# XFAIL: WARP && DirectX && host-x86_64 && AVX512
+
 # DXC emits SPIR-V subgroup operations with unsupported matrix types.
 # Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/7093
 # XFAIL: DXC && Vulkan

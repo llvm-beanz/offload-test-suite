@@ -1,5 +1,8 @@
 # REQUIRES: Double && WaveMultiPrefix
 
+# https://github.com/llvm/offload-test-suite/issues/1792
+# XFAIL: WARP && DirectX && host-x86_64 && AVX512
+
 # RUN: split-file %S/Inputs/WaveMultiPrefixSum.test %t
 # RUN: split-file %S/Inputs/WaveMultiPrefixSum.fp.test %t
 # RUN: %dxc_target -T cs_6_5 -DTYPE_BITS=64 \
