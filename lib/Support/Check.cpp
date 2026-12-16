@@ -15,6 +15,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cmath>
 #include <cstring>
@@ -408,6 +409,7 @@ static const std::string getBufferStr(offloadtest::CPUBuffer *B) {
 }
 
 llvm::Error verifyResult(offloadtest::Result R) {
+  const llvm::TimeTraceScope Scope("VerifyResult", R.Name);
   llvm::SmallString<256> Str;
   llvm::raw_svector_ostream OS(Str);
   OS << "Test failed: " << R.Name << "\n";

@@ -24,6 +24,7 @@
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Regex.h"
+#include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include <string>
 
@@ -69,25 +70,48 @@ static cl::opt<std::string> AdapterRegex(
         "Case-insensitive regular expression to match GPU adapter description"),
     cl::value_desc("<regex>"), cl::init(""));
 
-static std::unique_ptr<MemoryBuffer> readFile(const std::string &Path) {
-  const ExitOnError ExitOnErr("gpu-exec: error: ");
+static cl::opt<std::string>
+    TimeTrace("time-trace",
+              cl::desc("Write a time trace to the specified file"),
+              cl::value_desc("filename"));
+
+static Expected<std::unique_ptr<MemoryBuffer>>
+readFile(const std::string &Path) {
   ErrorOr<std::unique_ptr<MemoryBuffer>> FileOrErr =
       MemoryBuffer::getFileOrSTDIN(Path);
-  ExitOnErr(errorCodeToError(FileOrErr.getError()));
+  if (std::error_code EC = FileOrErr.getError())
+    return createFileError(Path, EC);
 
   return std::move(FileOrErr.get());
 }
 
-static int run();
+static Error run();
 
 int main(int ArgC, char **ArgV) {
   const InitLLVM X(ArgC, ArgV);
   cl::ParseCommandLineOptions(ArgC, ArgV, "GPU Execution Tool");
 
-  if (run())
-    return 1;
+  if (!TimeTrace.empty())
+    timeTraceProfilerInitialize(500, ArgV[0]);
 
-  return 0;
+  Error RunErr = [] {
+    const TimeTraceScope Scope("Offloader", InputPipeline);
+    return run();
+  }();
+
+  int Status = 0;
+  if (RunErr) {
+    logAllUnhandledErrors(std::move(RunErr), errs(), "gpu-exec: error: ");
+    Status = 1;
+  }
+  if (!TimeTrace.empty()) {
+    if (Error Err = timeTraceProfilerWrite(TimeTrace, "")) {
+      logAllUnhandledErrors(std::move(Err), errs(), "gpu-exec: error: ");
+      Status = 1;
+    }
+    timeTraceProfilerCleanup();
+  }
+  return Status;
 }
 
 static bool matchesRegexIgnoreCase(StringRef GPUDescription,
@@ -96,52 +120,64 @@ static bool matchesRegexIgnoreCase(StringRef GPUDescription,
   return R.isValid() && R.match(GPUDescription);
 }
 
-static int run() {
-  const ExitOnError ExitOnErr("gpu-exec: error: ");
+static Error run() {
   const DeviceConfig Config = {Debug, Validation};
   auto DevicesOrErr = initializeDevices(Config);
-  if (!DevicesOrErr) {
-    logAllUnhandledErrors(DevicesOrErr.takeError(), errs(),
-                          "gpu-exec: error: ");
-    return 1;
-  }
+  if (!DevicesOrErr)
+    return DevicesOrErr.takeError();
   auto Devices = std::move(*DevicesOrErr);
 
-  const std::unique_ptr<MemoryBuffer> PipelineBuf = readFile(InputPipeline);
+  std::unique_ptr<MemoryBuffer> PipelineBuf;
   Pipeline PipelineDesc;
-  yaml::Input YIn(PipelineBuf->getBuffer());
-  YIn >> PipelineDesc;
-  ExitOnErr(llvm::errorCodeToError(YIn.error()));
+  {
+    const TimeTraceScope Scope("LoadPipeline", InputPipeline);
+    auto BufferOrErr = readFile(InputPipeline);
+    if (!BufferOrErr)
+      return BufferOrErr.takeError();
+    PipelineBuf = std::move(*BufferOrErr);
+    yaml::Input YIn(PipelineBuf->getBuffer());
+    YIn >> PipelineDesc;
+    if (std::error_code EC = YIn.error())
+      return errorCodeToError(EC);
+  }
 
-  // Read in the shaders.
-  //
-  // RayTracing pipelines compile every entry point — raygen, miss,
-  // closest-hit, any-hit, intersection, callable — into a single DXIL
-  // library via `dxc -T lib_6_x` / `clang-dxc -T lib_6_x`. That's the
-  // shape every real DXR app ships: D3D12's CreateStateObject requires a
-  // DXIL-library subobject anyway, and the driver fuses entry points
-  // across the whole library at link time. So when an RT pipeline is
-  // paired with a single input file, fan that one blob across every
-  // Shaders[] entry rather than asking the test author to duplicate the
-  // path N times on the offloader command line.
-  if (PipelineDesc.isRayTracing() && InputShader.size() == 1 &&
-      PipelineDesc.Shaders.size() > 1) {
-    const std::unique_ptr<MemoryBuffer> Lib = readFile(InputShader[0]);
-    const StringRef LibBytes = Lib->getBuffer();
-    const StringRef LibName = Lib->getBufferIdentifier();
-    for (size_t I = 0; I < PipelineDesc.Shaders.size(); ++I)
-      PipelineDesc.Shaders[I].Shader =
-          MemoryBuffer::getMemBufferCopy(LibBytes, LibName);
-  } else {
-    for (size_t I = 0; I < InputShader.size(); ++I) {
-      PipelineDesc.Shaders[I].Shader = readFile(InputShader[I]);
+  {
+    const TimeTraceScope Scope("LoadShaders");
+    // Read in the shaders.
+    //
+    // RayTracing pipelines compile every entry point — raygen, miss,
+    // closest-hit, any-hit, intersection, callable — into a single DXIL
+    // library via `dxc -T lib_6_x` / `clang-dxc -T lib_6_x`. That's the
+    // shape every real DXR app ships: D3D12's CreateStateObject requires a
+    // DXIL-library subobject anyway, and the driver fuses entry points
+    // across the whole library at link time. So when an RT pipeline is
+    // paired with a single input file, fan that one blob across every
+    // Shaders[] entry rather than asking the test author to duplicate the
+    // path N times on the offloader command line.
+    if (PipelineDesc.isRayTracing() && InputShader.size() == 1 &&
+        PipelineDesc.Shaders.size() > 1) {
+      auto Lib = readFile(InputShader[0]);
+      if (!Lib)
+        return Lib.takeError();
+      const StringRef LibBytes = (*Lib)->getBuffer();
+      const StringRef LibName = (*Lib)->getBufferIdentifier();
+      for (size_t I = 0; I < PipelineDesc.Shaders.size(); ++I)
+        PipelineDesc.Shaders[I].Shader =
+            MemoryBuffer::getMemBufferCopy(LibBytes, LibName);
+    } else {
+      if (InputShader.size() != PipelineDesc.Shaders.size())
+        return createStringError(
+            std::errc::invalid_argument,
+            "Pipeline description expects %d shader(s) %d provided",
+            PipelineDesc.Shaders.size(), InputShader.size());
+
+      for (size_t I = 0; I < InputShader.size(); ++I) {
+        auto Shader = readFile(InputShader[I]);
+        if (!Shader)
+          return Shader.takeError();
+        PipelineDesc.Shaders[I].Shader = std::move(*Shader);
+      }
     }
-
-    if (InputShader.size() != PipelineDesc.Shaders.size())
-      ExitOnErr(createStringError(
-          std::errc::invalid_argument,
-          "Pipeline description expects %d shader(s) %d provided",
-          PipelineDesc.Shaders.size(), InputShader.size()));
   }
 
   // Try to guess the API by reading the shader binary.
@@ -163,18 +199,13 @@ static int run() {
   }
 
   if (UseWarp && APIToUse != GPUAPI::DirectX)
-    ExitOnErr(createStringError(std::errc::executable_format_error,
-                                "WARP required DirectX API"));
+    return createStringError(std::errc::executable_format_error,
+                             "WARP required DirectX API");
 
   if (APIToUse == GPUAPI::Unknown)
-    ExitOnErr(
-        createStringError(std::errc::executable_format_error,
-                          "Could not identify API to execute provided shader"));
-
-  if (Devices.empty()) {
-    errs() << "No device available.";
-    return 1;
-  }
+    return createStringError(
+        std::errc::executable_format_error,
+        "Could not identify API to execute provided shader");
 
   for (const auto &D : Devices) {
     if (D->getAPI() != APIToUse)
@@ -184,52 +215,58 @@ static int run() {
     if (!AdapterRegex.empty() &&
         !matchesRegexIgnoreCase(D->getDescription(), AdapterRegex))
       continue;
-    ExitOnErr(D->executeProgram(PipelineDesc));
+    {
+      const TimeTraceScope Scope("ExecuteProgram", [&] {
+        return (D->getAPIName() + ": " + D->getDescription()).str();
+      });
+      if (Error Err = D->executeProgram(PipelineDesc))
+        return Err;
+    }
 
     // check the results
-    llvm::Error ResultErr = Error::success();
-    for (const auto &R : PipelineDesc.Results)
-      ResultErr = llvm::joinErrors(std::move(ResultErr), verifyResult(R));
-
-    if (ResultErr) {
-      logAllUnhandledErrors(std::move(ResultErr), errs());
-      return 1;
+    {
+      const TimeTraceScope Scope("VerifyResults");
+      llvm::Error ResultErr = Error::success();
+      for (const auto &R : PipelineDesc.Results)
+        ResultErr = llvm::joinErrors(std::move(ResultErr), verifyResult(R));
+      if (ResultErr)
+        return ResultErr;
     }
 
     for (const auto &B : PipelineDesc.Buffers) {
       if (B.Name == ImageOutput) {
         if (B.ArraySize != 1)
-          ExitOnErr(
-              createStringError(std::errc::invalid_argument,
-                                "Cannot output image for buffer '%s' with "
-                                "array size %d, which is greater than 1",
-                                B.Name.c_str(), B.ArraySize));
+          return createStringError(std::errc::invalid_argument,
+                                   "Cannot output image for buffer '%s' with "
+                                   "array size %d, which is greater than 1",
+                                   B.Name.c_str(), B.ArraySize);
 
+        const TimeTraceScope Scope("WriteOutput", OutputFilename);
         const ImageRef Img = ImageRef(B);
-        ExitOnErr(Image::writePNG(Img, OutputFilename));
-        return 0;
+        return Image::writePNG(Img, OutputFilename);
       }
     }
 
     if (Quiet)
-      return 0;
+      return Error::success();
 
     llvm::sys::fs::OpenFlags OpenFlags = llvm::sys::fs::OF_None;
     if (ImageOutput.empty()) {
+      const TimeTraceScope Scope("WriteOutput", OutputFilename);
       std::error_code EC;
       OpenFlags |= llvm::sys::fs::OF_Text;
       auto Out =
           std::make_unique<llvm::ToolOutputFile>(OutputFilename, EC, OpenFlags);
-      ExitOnErr(llvm::errorCodeToError(EC));
+      if (EC)
+        return errorCodeToError(EC);
 
       yaml::Output YOut(Out->os());
       YOut << PipelineDesc;
       Out->keep();
-      return 0;
+      return Error::success();
     }
 
-    ExitOnErr(
-        createStringError(Twine("No descriptor with name ") + ImageOutput));
+    return createStringError(Twine("No descriptor with name ") + ImageOutput);
   }
-  return 1;
+  return createStringError("No matching device available.");
 }

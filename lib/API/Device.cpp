@@ -18,6 +18,7 @@
 
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <memory>
@@ -98,6 +99,7 @@ Device::~Device() {}
 
 llvm::Expected<llvm::SmallVector<std::unique_ptr<Device>>>
 offloadtest::initializeDevices(const DeviceConfig Config) {
+  const llvm::TimeTraceScope Scope("InitializeDevices");
   llvm::SmallVector<std::unique_ptr<Device>> Devices;
   llvm::Error Err = llvm::Error::success();
 
@@ -158,6 +160,7 @@ llvm::Error offloadtest::buildPipelineAccelerationStructures(
         llvm::SmallVector<std::unique_ptr<AccelerationStructure>>>
         &PreallocatedTLASes,
     llvm::SmallVectorImpl<std::unique_ptr<Buffer>> &OutInputBuffers) {
+  const llvm::TimeTraceScope Scope("PrepareAccelerationStructures");
   if (P.AccelStructs.BLAS.empty() && P.AccelStructs.TLAS.empty())
     return llvm::Error::success();
 

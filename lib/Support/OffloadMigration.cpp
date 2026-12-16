@@ -4,6 +4,7 @@
 #include "API/FormatConversion.h"
 
 #include "llvm/ADT/STLForwardCompat.h"
+#include "llvm/Support/TimeProfiler.h"
 
 namespace offloadtest {
 
@@ -125,6 +126,7 @@ llvm::Error copyBackResource(offloadtest::ComputeEncoder &ReadbackEncoder,
 }
 
 llvm::Error readBack(Device &Dev, Pipeline &P, SharedInvocationState &IS) {
+  const llvm::TimeTraceScope Scope("Readback");
   auto MemCpyBack = [&Dev](ResourcePair &R) -> llvm::Error {
     if (!R.first->isReadWrite())
       return llvm::Error::success();
@@ -191,6 +193,7 @@ llvm::Error readBack(Device &Dev, Pipeline &P, SharedInvocationState &IS) {
 
 llvm::Error createResources(Device &Dev, Pipeline &P,
                             SharedInvocationState &IS) {
+  const llvm::TimeTraceScope Scope("CreateResources");
   auto EncOrErr = IS.CB->createComputeEncoder();
   if (!EncOrErr)
     return EncOrErr.takeError();
