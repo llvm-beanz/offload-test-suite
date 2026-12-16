@@ -23,6 +23,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/ToolOutputFile.h"
@@ -74,6 +75,11 @@ static cl::opt<std::string>
     TimeTrace("time-trace",
               cl::desc("Write a time trace to the specified file"),
               cl::value_desc("filename"));
+
+static cl::opt<std::string> ShaderAnalyzer(
+    "shader-analyzer",
+    cl::desc("Analyze each shader binary and write <input>.stats.json"),
+    cl::value_desc("executable"), cl::ZeroOrMore);
 
 static Expected<std::unique_ptr<MemoryBuffer>>
 readFile(const std::string &Path) {
@@ -176,6 +182,28 @@ static Error run() {
         if (!Shader)
           return Shader.takeError();
         PipelineDesc.Shaders[I].Shader = std::move(*Shader);
+      }
+    }
+  }
+
+  if (!ShaderAnalyzer.empty()) {
+    auto Analyzer = sys::findProgramByName(ShaderAnalyzer.getValue());
+    if (!Analyzer)
+      return createFileError(ShaderAnalyzer.getValue(), Analyzer.getError());
+
+    for (const auto &Shader : InputShader) {
+      const TimeTraceScope Scope("AnalyzeShader", Shader);
+      const std::string Stats = Shader + ".stats.json";
+      const StringRef Args[] = {*Analyzer, Shader, "-o", Stats};
+      std::string Message;
+      int Status = sys::ExecuteAndWait(*Analyzer, Args, std::nullopt, {}, 0, 0,
+                                       &Message);
+      if (Status != 0) {
+        if (Message.empty())
+          Message = "exit code " + std::to_string(Status);
+        return createStringError("Shader analyzer '%s' failed for '%s': %s",
+                                 Analyzer->c_str(), Shader.c_str(),
+                                 Message.c_str());
       }
     }
   }

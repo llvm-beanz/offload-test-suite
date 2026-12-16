@@ -99,6 +99,23 @@ The offload test suite's code is clang-tidy clean for a limited ruleset.
 If you have clang-tidy installed locally you can enable clang-tidy by adding `-DOFFLOADTEST_USE_CLANG_TIDY=On` to your CMake invocation.
 You can also add `-DOFFLOADTEST_CLANG_TIDY_APPLY_FIX=On` to enable automatically applying the clang-tidy fix-its for any warnings that have automated fixes.
 
+## Analyzing shader binaries
+
+Pass `-shader-analyzer=<executable>` to run an external analysis tool on each
+shader input before GPU execution:
+
+```shell
+offloader -shader-analyzer=/path/to/build-rel/bin/dxil-analyze \
+  pipeline.yaml shader.dxil
+```
+
+The offloader invokes `<executable> <input binary> -o <input binary>.stats.json`
+once per command-line shader input. Output files are placed alongside their
+input binaries; for example, `shader.dxil` produces `shader.dxil.stats.json`.
+Analysis runs on the original binary before any API-specific conversion. Tool
+launch errors and nonzero exits fail the offloader, and tool diagnostics remain
+visible. Time traces include an `AnalyzeShader` scope for each invocation.
+
 ## Profiling offloader
 
 Pass `-time-trace=<path>` to `offloader` to write an LLVM time trace that can be
