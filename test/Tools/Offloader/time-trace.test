@@ -1,0 +1,94 @@
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader -time-trace=%t/output.json -o %t/output.yaml %t/pipeline.yaml %t.o
+# RUN: %python %t/check.py %t/output.json WriteOutput
+# RUN: %offloader -quiet -time-trace=%t/quiet.json %t/pipeline.yaml %t.o
+# RUN: %python %t/check.py %t/quiet.json
+# RUN: %offloader -time-trace=%t/png.json -r Out -o %t/output.png %t/pipeline.yaml %t.o
+# RUN: %python %t/check.py %t/png.json WriteOutput
+# RUN: not %offloader -time-trace=%t/input-error.json %t/missing.yaml %t.o 2>&1 | FileCheck %s --check-prefix=INPUT-ERROR
+# RUN: %python %t/check.py %t/input-error.json LoadPipeline
+# RUN: not %offloader -time-trace=%t/shader-error.json %t/pipeline.yaml %t/missing.o 2>&1 | FileCheck %s --check-prefix=SHADER-ERROR
+# RUN: %python %t/check.py %t/shader-error.json LoadShaders
+# RUN: %dxc_target -T cs_6_0 -DFAIL -Fo %t-fail.o %t/source.hlsl
+# RUN: not %offloader -time-trace=%t/verify-error.json %t/pipeline.yaml %t-fail.o 2>&1 | FileCheck %s --check-prefix=VERIFY-ERROR
+# RUN: %python %t/check.py %t/verify-error.json VerifyResults
+# RUN: not %offloader -quiet -time-trace=%t/missing/trace.json %t/pipeline.yaml %t.o 2>&1 | FileCheck %s --check-prefix=TRACE-ERROR
+
+# INPUT-ERROR: gpu-exec: error: {{.*}}missing.yaml
+# SHADER-ERROR: gpu-exec: error: {{.*}}missing.o
+# VERIFY-ERROR: Test failed: Output
+# TRACE-ERROR: gpu-exec: error: Could not open {{.*}}trace.json
+
+#--- source.hlsl
+RWStructuredBuffer<uint4> Out : register(u0);
+
+[numthreads(1,1,1)]
+void main() {
+#ifdef FAIL
+  Out[0] = 0;
+#else
+  Out[0] = uint4(20, 30, 40, 50);
+#endif
+}
+
+#--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: Out
+    Format: UInt32
+    Channels: 4
+    FillSize: 16
+    OutputProps: { Width: 1, Height: 1, Depth: 1 }
+  - Name: Expected
+    Format: UInt32
+    Channels: 4
+    Data: [ 20, 30, 40, 50 ]
+Results:
+  - Result: Output
+    Rule: BufferExact
+    Actual: Out
+    Expected: Expected
+DescriptorSets:
+  - Resources:
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding: { Register: 0, Space: 0 }
+      VulkanBinding: { Binding: 0 }
+...
+
+#--- check.py
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    trace = json.load(f)
+
+totals = {
+    event["name"]: event
+    for event in trace["traceEvents"]
+    if event["name"].startswith("Total ")
+}
+# Totals include scopes shorter than the trace granularity.
+assert totals["Total Offloader"]["args"]["count"] == 1
+assert totals["Total InitializeDevices"]["args"]["count"] == 1
+if len(sys.argv) > 2:
+    assert "Total " + sys.argv[2] in totals
+else:
+    assert "Total WriteOutput" not in totals
+
+if "Total ExecuteProgram" in totals:
+    for phase in (
+        "CreateResources",
+        "CreatePipeline",
+        "PrepareCommands",
+        "Submit",
+        "WaitForCompletion",
+        "Readback",
+        "VerifyResults",
+        "VerifyResult",
+    ):
+        assert "Total " + phase in totals, phase

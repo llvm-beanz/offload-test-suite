@@ -34,6 +34,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "../Util.h"
@@ -269,6 +270,7 @@ public:
   uint64_t getFenceValue() override { return Event->signaledValue(); }
 
   llvm::Error waitForCompletion(uint64_t SignalValue) override {
+    const llvm::TimeTraceScope Scope("WaitForCompletion", "Metal");
     if (!Event->waitUntilSignaledValue(SignalValue, UINT64_MAX))
       return llvm::createStringError(std::errc::timed_out,
                                      "Timed out waiting on shared event.");
@@ -645,6 +647,7 @@ public:
 
 llvm::Expected<offloadtest::SubmitResult> MTLQueue::submit(
     llvm::SmallVector<std::unique_ptr<offloadtest::CommandBuffer>> CBs) {
+  const llvm::TimeTraceScope Scope("Submit", "Metal");
   // Non-blocking: query how far the GPU has progressed and release
   // command buffers from completed submissions.
   {
@@ -1365,6 +1368,8 @@ public:
   }
 
   llvm::Error createDescriptorHeap(Pipeline &P, InvocationState &State) {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "Metal descriptor heap");
     if (P.getDescriptorCount() == 0) {
       llvm::outs()
           << "No descriptors found, skipping descriptor heap creation.\n";
@@ -1387,6 +1392,7 @@ public:
   llvm::Expected<MetalIR> convertToMetalIR(Stages Stage, bool IsGraphics,
                                            IRRootSignature *RootSig,
                                            const ShaderContainer &SC) {
+    const llvm::TimeTraceScope Scope("ConvertShader", SC.EntryPoint);
     const IRCompilerPtr Compiler(IRCompilerCreate());
     if (!Compiler)
       return llvm::createStringError(std::errc::not_supported,
@@ -1452,6 +1458,7 @@ public:
                            const IRRayTracingPipelineConfiguration *RTConfig,
                            llvm::StringRef Entry,
                            const llvm::MemoryBuffer &Library) {
+    const llvm::TimeTraceScope Scope("ConvertShader", Entry);
     IRCompilerPtr Compiler(IRCompilerCreate());
     if (!Compiler)
       return llvm::createStringError(std::errc::not_supported,
@@ -1707,6 +1714,7 @@ public:
   }
 
   llvm::Error createBuffers(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("CreateResources", "Metal");
     auto CreateBuffer =
         [&IS,
          this](Resource &R,
@@ -1859,6 +1867,7 @@ public:
   }
 
   llvm::Error createComputeCommands(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands", "Metal compute");
     auto EncoderOrErr = IS.CB->createComputeEncoder();
     if (!EncoderOrErr)
       return EncoderOrErr.takeError();
@@ -1953,6 +1962,7 @@ public:
   }
 
   llvm::Error createGraphicsCommands(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands", "Metal graphics");
     if (auto Err = createRenderTarget(P, IS))
       return Err;
     // TODO: Always created for graphics pipelines. Consider making this
@@ -2035,6 +2045,7 @@ public:
   }
 
   llvm::Error copyBack(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("Readback", "Metal");
     auto MemCpyBack = [](ResourcePair &Pair) -> llvm::Error {
       const Resource &R = *Pair.first;
       if (!R.isReadWrite())
@@ -2103,6 +2114,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>>
   createPipelineRT(llvm::StringRef Name, const BindingsDesc &BD,
                    const RayTracingPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Metal ray tracing");
     if (!Device->supportsRaytracing())
       return llvm::createStringError(
           std::errc::not_supported,
@@ -2298,6 +2310,8 @@ public:
   llvm::Expected<std::unique_ptr<ShaderBindingTable>>
   createShaderBindingTable(const PipelineState &PSO,
                            const ShaderBindingTableDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "Metal shader binding table");
     if (!llvm::isa<MTLRayTracingPipelineState>(&PSO))
       return llvm::createStringError(
           std::errc::invalid_argument,
@@ -2492,6 +2506,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>>
   createPipelineCs(llvm::StringRef Name, const BindingsDesc &BindingsDesc,
                    ShaderContainer CS) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Metal compute");
     IRRootSignaturePtr RootSig;
     std::unique_ptr<MTLTopLevelArgumentBuffer> ArgBuffer;
     if (auto Err = createRootSignature(BindingsDesc, /*IsGraphics=*/false,
@@ -2544,6 +2559,7 @@ public:
   createTraditionalRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const TraditionalRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Metal raster");
     if (Desc.ShadingRate != FragmentShadingRate::Rate1x1)
       return llvm::createStringError(
           std::errc::not_supported,
@@ -2746,6 +2762,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>> createMeshShaderRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const MeshShaderRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Metal mesh");
     if (Desc.ShadingRate != FragmentShadingRate::Rate1x1)
       return llvm::createStringError(
           std::errc::not_supported,
@@ -3503,6 +3520,7 @@ llvm::Error MTLComputeEncoder::dispatchRays(const PipelineState &PSO,
 llvm::Error offloadtest::initializeMetalDevices(
     const DeviceConfig /*Config*/,
     llvm::SmallVectorImpl<std::unique_ptr<Device>> &Devices) {
+  const llvm::TimeTraceScope Scope("InitializeBackend", "Metal");
   MTL::Device *MetalDevice = MTL::CreateSystemDefaultDevice();
   MTL::CommandQueue *MetalQueue = MetalDevice->newCommandQueue();
 

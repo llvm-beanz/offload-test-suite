@@ -21,6 +21,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/TimeProfiler.h"
 
 #include "../Util.h"
 
@@ -967,6 +968,7 @@ public:
   }
 
   llvm::Error waitForCompletion(uint64_t SignalValue) override {
+    const llvm::TimeTraceScope Scope("WaitForCompletion", "Vulkan");
     VkSemaphoreWaitInfo WaitInfo = {};
     WaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     WaitInfo.semaphoreCount = 1;
@@ -2570,6 +2572,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>>
   createPipelineCs(llvm::StringRef Name, const BindingsDesc &BindingsDesc,
                    ShaderContainer CS) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan compute");
     auto CSModOrErr = createShaderModule(CS.Shader, "compute");
     if (!CSModOrErr)
       return CSModOrErr.takeError();
@@ -2674,6 +2677,7 @@ public:
   createTraditionalRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const TraditionalRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan raster");
     assert(Desc.ViewportCount > 0 &&
            Desc.ViewportCount <= offloadtest::MaxViewports);
     if (auto Err =
@@ -2999,6 +3003,7 @@ public:
   llvm::Expected<std::unique_ptr<PipelineState>> createMeshShaderRasterPipeline(
       llvm::StringRef Name, const BindingsDesc &BindingsDesc,
       const MeshShaderRasterPipelineCreateDesc &Desc) override {
+    const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan mesh");
     if (auto Err =
             validateVulkanSampleCount(Desc.SampleCount, "Pipeline SampleCount"))
       return Err;
@@ -4295,6 +4300,7 @@ public:
   }
 
   llvm::Error createResources(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("CreateResources", "Vulkan");
     for (auto &D : P.Sets) {
       for (auto &R : D.Resources) {
         if (R.isAccelerationStructure()) {
@@ -4352,6 +4358,8 @@ public:
   }
 
   llvm::Error createDescriptorPool(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "Vulkan descriptor pool");
 
     constexpr VkDescriptorType DescriptorTypes[] = {
         VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -4445,6 +4453,8 @@ public:
   }
 
   llvm::Error createDescriptorSets(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands",
+                                     "Vulkan descriptor sets");
     if (P.Sets.size() == 0)
       return llvm::Error::success();
 
@@ -5072,6 +5082,7 @@ public:
   }
 
   llvm::Error createCommands(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("PrepareCommands", "Vulkan execution");
     for (auto &R : IS.Resources)
       copyResourceDataToDevice(IS, R);
 
@@ -5189,6 +5200,7 @@ public:
   }
 
   llvm::Error readBackData(Pipeline &P, InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("Readback", "Vulkan");
     uint32_t BufIdx = 0;
     for (auto &S : P.Sets) {
       for (int I = 0, E = S.Resources.size(); I < E; ++I, ++BufIdx) {
@@ -5251,6 +5263,7 @@ public:
   }
 
   void cleanup(InvocationState &IS) {
+    const llvm::TimeTraceScope Scope("Cleanup", "Vulkan");
     // Wait for all in-flight submissions to complete before destroying
     // resources. On the happy path the caller already waited, but this
     // handles early-return error paths.
@@ -5543,7 +5556,10 @@ public:
     llvm::outs() << "Memory buffers created.\n";
     // No explicit wait: the next submit's GPU-side timeline semaphore
     // dependency ensures the copy completes before the dispatch runs.
-    auto CopyResult = GraphicsQueue.submit(std::move(State.CB));
+    auto CopyResult = [&] {
+      const llvm::TimeTraceScope Scope("SubmitUploads", "Vulkan");
+      return GraphicsQueue.submit(std::move(State.CB));
+    }();
     if (!CopyResult)
       return CopyResult.takeError();
     llvm::outs() << "Executed copy command buffer.\n";
@@ -5564,7 +5580,10 @@ public:
     if (auto Err = createCommands(P, State))
       return Err;
     llvm::outs() << "Commands created.\n";
-    auto DispatchResult = GraphicsQueue.submit(std::move(State.CB));
+    auto DispatchResult = [&] {
+      const llvm::TimeTraceScope Scope("SubmitExecution", "Vulkan");
+      return GraphicsQueue.submit(std::move(State.CB));
+    }();
     if (!DispatchResult)
       return DispatchResult.takeError();
     llvm::outs() << "Executed compute command buffer.\n";
@@ -5917,6 +5936,7 @@ llvm::Error VKComputeEncoder::batchBuildAS(llvm::ArrayRef<ASBuildItem> Items) {
 llvm::Expected<std::unique_ptr<PipelineState>>
 VulkanDevice::createPipelineRT(llvm::StringRef Name, const BindingsDesc &BD,
                                const RayTracingPipelineCreateDesc &Desc) {
+  const llvm::TimeTraceScope Scope("CreatePipeline", "Vulkan ray tracing");
   if (!HasRTPipelineSupport)
     return llvm::createStringError(
         std::errc::not_supported,
@@ -6045,6 +6065,8 @@ VulkanDevice::createPipelineRT(llvm::StringRef Name, const BindingsDesc &BD,
 llvm::Expected<std::unique_ptr<ShaderBindingTable>>
 VulkanDevice::createShaderBindingTable(const PipelineState &PSO,
                                        const ShaderBindingTableDesc &Desc) {
+  const llvm::TimeTraceScope Scope("PrepareCommands",
+                                   "Vulkan shader binding table");
   if (!HasRTPipelineSupport)
     return llvm::createStringError(
         std::errc::not_supported,
@@ -6226,6 +6248,7 @@ llvm::Error VKComputeEncoder::dispatchRays(const PipelineState &PSO,
 
 llvm::Expected<offloadtest::SubmitResult> VulkanQueue::submit(
     llvm::SmallVector<std::unique_ptr<offloadtest::CommandBuffer>> CBs) {
+  const llvm::TimeTraceScope Scope("Submit", "Vulkan");
   // Non-blocking: query how far the GPU has progressed and release
   // command buffers from completed submissions.
   {
@@ -6291,6 +6314,7 @@ llvm::Expected<offloadtest::SubmitResult> VulkanQueue::submit(
 llvm::Error offloadtest::initializeVulkanDevices(
     const DeviceConfig Config,
     llvm::SmallVectorImpl<std::unique_ptr<Device>> &Devices) {
+  const llvm::TimeTraceScope Scope("InitializeBackend", "Vulkan");
   // Request the highest supported API version
   uint32_t ApiVersion = 0;
   vkEnumerateInstanceVersion(&ApiVersion);

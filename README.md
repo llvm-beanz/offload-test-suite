@@ -99,6 +99,12 @@ The offload test suite's code is clang-tidy clean for a limited ruleset.
 If you have clang-tidy installed locally you can enable clang-tidy by adding `-DOFFLOADTEST_USE_CLANG_TIDY=On` to your CMake invocation.
 You can also add `-DOFFLOADTEST_CLANG_TIDY_APPLY_FIX=On` to enable automatically applying the clang-tidy fix-its for any warnings that have automated fixes.
 
+## Profiling offloader
+
+Pass `-time-trace=<path>` to `offloader` to write an LLVM time trace that can be
+opened in Perfetto or a Chrome trace viewer. The tracing times measure CPU wall
+clock time and may exhibit some noise due to API overhead.
+
 # Failing tests
 
 Tests which are failing can be prevented from running using `XFAIL` and `UNSUPPORTED`. When `XFAIL`ing a test make sure to add a comment above
