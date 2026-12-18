@@ -1,0 +1,134 @@
+# Test msad4 byte alignment, zero-byte masks, and unsigned differences.
+# Cover equal bytes, the largest sum, and accumulation up to 65535.
+# Check that the highest source byte does not affect the result.
+
+#--- source.hlsl
+
+StructuredBuffer<uint> Reference : register(t0);
+StructuredBuffer<uint2> Source : register(t1);
+StructuredBuffer<uint4> Accum : register(t2);
+RWStructuredBuffer<uint4> Out : register(u3);
+
+[numthreads(11,1,1)]
+void main(uint3 DTID : SV_DispatchThreadID) {
+  uint I = DTID.x;
+  Out[I] = msad4(Reference[I], Source[I], Accum[I]);
+}
+
+//--- pipeline.yaml
+
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+Buffers:
+  - Name: Reference
+    Format: Hex32
+    Stride: 4
+    Data: [
+      0xA100B2C3, 0x00000000,
+      0x817FFF01, 0xFFFFFFFF,
+      0x01010101, 0x000000FF,
+      0x0000FF00, 0x00FF0000,
+      0xFF000000, 0xFFFFFFFF,
+      0x01010101
+    ]
+  - Name: Source
+    Format: Hex32
+    Stride: 8
+    Data: [
+      0xD7B0C372, 0x4F57C2A3,
+      0xFFFFFFFF, 0xFFFFFFFF,
+      0x817FFF01, 0x817FFF01,
+      0x00000000, 0x00000000,
+      0xFFFFFFFF, 0xFFFFFFFF,
+      0x00FF8000, 0x55FF0080,
+      0x00FF8000, 0x55FF0080,
+      0x00FF8000, 0x55FF0080,
+      0x00FF8000, 0x55FF0080,
+      0x00000000, 0x00000000,
+      0x01000000, 0xFF000000
+    ]
+  - Name: Accum
+    Format: UInt32
+    Stride: 16
+    Data: [
+      1, 2, 3, 4,
+      0, 1, 1234, 65535,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 0, 0, 0,
+      0, 10, 20, 30,
+      0, 10, 20, 30,
+      0, 10, 20, 30,
+      0, 10, 20, 30,
+      64515, 64514, 64000, 0,
+      0, 0, 0, 0
+    ]
+  - Name: Out
+    Format: UInt32
+    Stride: 16
+    FillSize: 176
+  - Name: Expected
+    Format: UInt32
+    Stride: 16
+    Data: [
+      153, 6, 92, 113,
+      0, 1, 1234, 65535,
+      0, 512, 504, 512,
+      1020, 1020, 1020, 1020,
+      1016, 1016, 1016, 1016,
+      255, 137, 20, 285,
+      127, 10, 275, 157,
+      0, 265, 147, 285,
+      255, 137, 275, 30,
+      65535, 65534, 65020, 1020,
+      3, 3, 3, 3
+    ]
+Results:
+  - Result: Msad4
+    Rule: BufferExact
+    Actual: Out
+    Expected: Expected
+DescriptorSets:
+  - Resources:
+    - Name: Reference
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Source
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Accum
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 3
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+...
+#--- end
+
+# Unimplemented: https://github.com/llvm/llvm-project/issues/99137
+# XFAIL: Clang
+
+# Bug: https://github.com/microsoft/DirectXShaderCompiler/issues/9213
+# XFAIL: DXC && Vulkan
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
