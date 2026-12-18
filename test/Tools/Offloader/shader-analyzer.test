@@ -1,0 +1,37 @@
+# The mock analyzer must be executable.
+# UNSUPPORTED: Windows
+# RUN: split-file %s %t
+# RUN: echo "#!"%python > "%t/analyzer tool"
+# RUN: cat %t/analyzer.py >> "%t/analyzer tool"
+# RUN: chmod +x "%t/analyzer tool"
+# Do not execute the fixture binaries; analysis must precede device selection.
+# RUN: not %offloader -adapter-regex=^$ "-shader-analyzer=%t/analyzer tool" %t/pipeline.yaml "%t/shader one.dxil" "%t/shader two.dxil" 2>&1 | FileCheck %s
+# RUN: FileCheck %s --check-prefix=FIRST < "%t/shader one.dxil.stats.json"
+# RUN: FileCheck %s --check-prefix=SECOND < "%t/shader two.dxil.stats.json"
+
+# CHECK: No matching device available.
+# FIRST: {"size": 17}
+# SECOND: {"size": 18}
+
+#--- analyzer.py
+import json
+from pathlib import Path
+import sys
+
+assert len(sys.argv) == 4 and sys.argv[2] == "-o", sys.argv
+Path(sys.argv[3]).write_text(json.dumps({"size": Path(sys.argv[1]).stat().st_size}))
+
+#--- shader one.dxil
+DXBCfirst shader
+#--- shader two.dxil
+DXBCsecond shader
+#--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: main
+  - Stage: Pixel
+    Entry: main
+Buffers: []
+DescriptorSets: []
+...
