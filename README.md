@@ -116,11 +116,79 @@ Analysis runs on the original binary before any API-specific conversion. Tool
 launch errors and nonzero exits fail the offloader, and tool diagnostics remain
 visible. Time traces include an `AnalyzeShader` scope for each invocation.
 
+To enable analysis for lit targets, configure CMake with
+`-DOFFLOADTEST_SHADER_ANALYZER=/absolute/path/to/shader-analyzer`.
+The default is empty (disabled). Lit passes this path to every `%offloader`
+command; choose an analyzer compatible with the binaries produced by the suites
+you run. An explicit `-shader-analyzer=` in a test disables analysis for that
+command, and an explicit nonempty path overrides the configured analyzer.
+Installed distributions accept the equivalent `--shader-analyzer=<path>` option
+in `configure-test-suite.py`.
+
 ## Profiling offloader
 
 Pass `-time-trace=<path>` to `offloader` to write an LLVM time trace that can be
 opened in Perfetto or a Chrome trace viewer. The tracing times measure CPU wall
 clock time and may exhibit some noise due to API overhead.
+
+To collect traces while running lit tests, configure CMake with
+`-DOFFLOADTEST_ENABLE_PROFILING=ON`. Profiling is off by default.
+`-DOFFLOADTEST_PROFILING_MODE=compile-time|runtime|all` selects which commands to
+profile (default: `all`).
+
+Lit adds `-ftime-trace=<path>` to compiler commands and `-time-trace=<path>` to
+offloader commands for the selected mode. Each invocation gets a separate
+`compile-*/trace.json` or `runtime-*/trace.json` beneath the test's
+`Output/<test-name>.tmp.profiles` directory in the build tree. Existing explicit
+trace options in a test are preserved instead of adding another option.
+Each automatically collected trace has a `command.json` sidecar recording the
+exact argument list, working directory, and compiler output file. Output paths
+using the test's temporary filename prefix are normalized to `%t`, allowing the
+same compile step to be identified across build directories and compilers.
+
+### Summarizing traces
+
+Use `utils/summarize_traces.py` to recursively summarize lit-generated traces and
+shader analysis statistics:
+
+```shell
+python3 utils/summarize_traces.py \
+  /path/to/build/tools/OffloadTest/test/clang-mtl \
+  --output summary.json
+```
+
+The default probes cover coarse compiler and runtime phases. Use
+`--probes probes.json` to select exact event names with a JSON list, for example:
+
+```json
+["ExecuteCompiler", "Frontend", "Backend", "Offloader", "ExecuteProgram",
+ "CreatePipeline", "ConvertShader", "WaitForCompletion"]
+```
+
+The output contains a `tests` list with suite-relative test names and a separate
+summary for each compiler/runtime trace. Each trace records its relative path,
+kind, command metadata when available, and per-process/thread probe trees.
+Repeated probes under the same selected parent are combined into `count` and
+inclusive `duration_us`; unselected parents are omitted. Children are already
+included in their parents' durations, so durations should not be added across
+hierarchy levels.
+
+Matching LLVM `Total ...` records are collected separately in each trace's
+`totals` list, without the `Total ` prefix. These include scopes shorter than the
+tracing granularity, but have no recoverable hierarchy. Raw events, timestamps,
+and per-event details are not copied into the summary. Invalid traces produce
+an error without replacing an existing output file.
+
+Shader analyzer outputs (`<shader binary>.stats.json`) are collected in each
+test's `shader_stats` list. Each entry contains the suite-relative `path`, the
+normalized shader `output` (such as `%t.o` or `%t-vertex.o`), and the analyzer's
+complete JSON object under `stats`, including per-function counters. Shader
+outputs remain separate: counters are not summed across shaders, functions, or
+timing traces. Lit's `.tmp` filename prefix identifies the owning test; unrelated
+stats files without that prefix are ignored. Tests with statistics but no timing
+traces are included with an empty `traces` list, so profiling need not be enabled.
+Tests without shader statistics have an empty `shader_stats` list. Invalid stats
+files produce an error without replacing an existing summary or an input file.
 
 # Failing tests
 

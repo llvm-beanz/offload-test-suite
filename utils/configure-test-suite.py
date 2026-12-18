@@ -168,6 +168,12 @@ def main():
         help="Override CMAKE_SYSTEM_NAME-equivalent OS name (default: auto-detect).",
     )
     p.add_argument(
+        "--shader-analyzer",
+        type=pathlib.Path,
+        default=None,
+        help="Shader analysis executable to run on each offloader input (default: disabled).",
+    )
+    p.add_argument(
         "--warp-arch",
         default="",
         help="WARP_ARCHITECTURE value (only for *-warp-d3d12 suites).",
@@ -259,6 +265,11 @@ def main():
             "CMAKE_SYSTEM_NAME": args.os_name,
             "OFFLOADTEST_ENABLE_DEBUG": "1" if args.enable_debug else "0",
             "OFFLOADTEST_ENABLE_VALIDATION": "1" if args.enable_validation else "0",
+            "OFFLOADTEST_SHADER_ANALYZER": (
+                str(args.shader_analyzer.resolve()) if args.shader_analyzer else ""
+            ),
+            "OFFLOADTEST_ENABLE_PROFILING": "0",
+            "OFFLOADTEST_PROFILING_MODE": "all",
         }
 
         site_cfg = suite_dir / "lit.site.cfg.py"
