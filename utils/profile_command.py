@@ -21,7 +21,7 @@ def compile_output(command, output_dir):
     output = os.path.abspath(output)
     profile_dir = os.path.abspath(output_dir)
     if profile_dir.endswith(".profiles"):
-        temporary = profile_dir[:-len(".profiles")]
+        temporary = profile_dir[: -len(".profiles")]
         if output == temporary or any(
             output.startswith(temporary + suffix) for suffix in (os.sep, ".", "-", "_")
         ):
@@ -54,7 +54,8 @@ def main():
                 "cwd": os.getcwd(),
                 "output": (
                     compile_output(command, args.output_dir)
-                    if args.kind == "compile" else None
+                    if args.kind == "compile"
+                    else None
                 ),
             }
             with open(
