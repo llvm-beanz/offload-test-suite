@@ -25,7 +25,7 @@ def compile_output(command, output_dir):
         if output == temporary or any(
             output.startswith(temporary + suffix) for suffix in (os.sep, ".", "-", "_")
         ):
-            return ("%t" + output[len(temporary):]).replace(os.sep, "/")
+            return ("%t" + output[len(temporary) :]).replace(os.sep, "/")
     return os.path.relpath(output).replace(os.sep, "/")
 
 

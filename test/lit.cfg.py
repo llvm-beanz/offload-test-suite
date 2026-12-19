@@ -344,7 +344,9 @@ def setDeviceFeatures(config, device, compiler):
         if "VK_KHR_ray_tracing_pipeline" in config.available_features:
             config.available_features.add("raytracing-pipeline")
 
-profile_command = os.path.join(config.offloadtest_src_root, "utils", "profile_command.py")
+profile_command = os.path.join(
+    config.offloadtest_src_root, "utils", "profile_command.py"
+)
 
 # Using the profiling launcher allows capturing the commands commandline and
 # generating unique filenames for the traces to avoid a single test overwriting
