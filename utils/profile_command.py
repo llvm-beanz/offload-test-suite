@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -63,6 +64,10 @@ def main():
             ) as stream:
                 json.dump(metadata, stream, indent=2)
                 stream.write("\n")
+        if os.name == "nt":
+            # exec on Windows starts a new process and exits with 0 right away,
+            # so lit would move on early and never see the command fail.
+            return subprocess.run(command).returncode
         os.execvp(command[0], command)
     except OSError as error:
         parser.exit(1, f"profiling error: {error}\n")
