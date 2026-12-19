@@ -291,7 +291,6 @@ install(PROGRAMS ${OFFLOADTEST_SOURCE_DIR}/utils/configure-test-suite.py
 
 install(PROGRAMS ${OFFLOADTEST_SOURCE_DIR}/utils/generate_test_groups.py
                  ${OFFLOADTEST_SOURCE_DIR}/utils/profile_command.py
-                 ${OFFLOADTEST_SOURCE_DIR}/utils/summarize_traces.py
   DESTINATION ${OFFLOADTEST_INSTALL_TESTDIR}/utils
   COMPONENT offload-test-suite)
 

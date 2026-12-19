@@ -146,50 +146,6 @@ exact argument list, working directory, and compiler output file. Output paths
 using the test's temporary filename prefix are normalized to `%t`, allowing the
 same compile step to be identified across build directories and compilers.
 
-### Summarizing traces
-
-Use `utils/summarize_traces.py` to recursively summarize lit-generated traces and
-shader analysis statistics:
-
-```shell
-python3 utils/summarize_traces.py \
-  /path/to/build/tools/OffloadTest/test/clang-mtl \
-  --output summary.json
-```
-
-The default probes cover coarse compiler and runtime phases. Use
-`--probes probes.json` to select exact event names with a JSON list, for example:
-
-```json
-["ExecuteCompiler", "Frontend", "Backend", "Offloader", "ExecuteProgram",
- "CreatePipeline", "ConvertShader", "WaitForCompletion"]
-```
-
-The output contains a `tests` list with suite-relative test names and a separate
-summary for each compiler/runtime trace. Each trace records its relative path,
-kind, command metadata when available, and per-process/thread probe trees.
-Repeated probes under the same selected parent are combined into `count` and
-inclusive `duration_us`; unselected parents are omitted. Children are already
-included in their parents' durations, so durations should not be added across
-hierarchy levels.
-
-Matching LLVM `Total ...` records are collected separately in each trace's
-`totals` list, without the `Total ` prefix. These include scopes shorter than the
-tracing granularity, but have no recoverable hierarchy. Raw events, timestamps,
-and per-event details are not copied into the summary. Invalid traces produce
-an error without replacing an existing output file.
-
-Shader analyzer outputs (`<shader binary>.stats.json`) are collected in each
-test's `shader_stats` list. Each entry contains the suite-relative `path`, the
-normalized shader `output` (such as `%t.o` or `%t-vertex.o`), and the analyzer's
-complete JSON object under `stats`, including per-function counters. Shader
-outputs remain separate: counters are not summed across shaders, functions, or
-timing traces. Lit's `.tmp` filename prefix identifies the owning test; unrelated
-stats files without that prefix are ignored. Tests with statistics but no timing
-traces are included with an empty `traces` list, so profiling need not be enabled.
-Tests without shader statistics have an empty `shader_stats` list. Invalid stats
-files produce an error without replacing an existing summary or an input file.
-
 # Failing tests
 
 Tests which are failing can be prevented from running using `XFAIL` and `UNSUPPORTED`. When `XFAIL`ing a test make sure to add a comment above
