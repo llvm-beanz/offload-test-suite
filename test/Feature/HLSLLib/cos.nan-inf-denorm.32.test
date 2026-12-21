@@ -61,9 +61,6 @@ DescriptorSets:
 # Bug https://github.com/llvm/llvm-project/issues/156069
 # XFAIL: MoltenVK && Clang
 
-# Bug: https://github.com/llvm/offload-test-suite/issues/701
-# XFAIL: Metal && !AppleM1 && !AppleM2 && Clang
-
 # RUN: split-file %s %t
 # RUN: %dxc_target -Gis -T cs_6_5 -Fo %t.o %t/source.hlsl
 # RUN: %offloader %t/pipeline.yaml %t.o
