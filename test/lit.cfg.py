@@ -345,6 +345,30 @@ def setDeviceFeatures(config, device, compiler):
             config.available_features.add("raytracing-pipeline")
 
 
+profile_command = os.path.join(
+    config.offloadtest_src_root, "utils", "profile_command.py"
+)
+
+
+# Using the profiling launcher allows capturing the commands commandline and
+# generating unique filenames for the traces to avoid a single test overwriting
+# the trace outputs.
+def profiling_launcher(kind):
+    if not config.offloadtest_enable_profiling:
+        return None
+    mode = config.offloadtest_profiling_mode
+    if mode != "all" and mode != ("compile-time" if kind == "compile" else "runtime"):
+        return None
+    config.available_features.add("profiling-" + kind)
+    return (
+        f'"{sys.executable}" "{profile_command}" '
+        f'--kind={kind} --output-dir="%t.profiles" --'
+    )
+
+
+compiler_launcher = profiling_launcher("compile")
+offloader_launcher = profiling_launcher("runtime")
+
 offloader_args = []
 if config.offloadtest_test_warp:
     offloader_args.append("-warp")
@@ -352,10 +376,18 @@ if config.offloadtest_enable_debug:
     offloader_args.append("-debug-layer")
 if config.offloadtest_enable_validation:
     offloader_args.append("-validation-layer")
+if config.offloadtest_shader_analyzer:
+    offloader_args.append(f'-shader-analyzer="{config.offloadtest_shader_analyzer}"')
+    config.available_features.add("shader-analyzer")
 if ShouldSearchByGPUName:
     offloader_args.extend([f'-adapter-regex="{GPUName}"'])
 tools.append(
-    ToolSubst("%offloader", command=FindTool("offloader"), extra_args=offloader_args)
+    ToolSubst(
+        "%offloader",
+        command=FindTool("offloader"),
+        extra_args=offloader_args,
+        launcher=offloader_launcher,
+    )
 )
 tools.append(ToolSubst("%api_query", command=FindTool("api-query")))
 
@@ -399,29 +431,46 @@ if config.offloadtest_test_clang:
         ExtraCompilerArgs.append("--dxv-path=%s" % config.offloadtest_dxc_dir)
         tools.append(
             ToolSubst(
-                "%dxc_target", FindTool("clang-dxc"), extra_args=ExtraCompilerArgs
+                "%dxc_target",
+                FindTool("clang-dxc"),
+                extra_args=ExtraCompilerArgs,
+                launcher=compiler_launcher,
             )
         )
         tools.append(
             ToolSubst(
-                "%dxc_target_lib", FindTool("clang-dxc"), extra_args=ExtraCompilerArgs
+                "%dxc_target_lib",
+                FindTool("clang-dxc"),
+                extra_args=ExtraCompilerArgs,
+                launcher=compiler_launcher,
             )
         )
     else:
         tools.append(
             ToolSubst(
-                "%dxc_target", FindTool("clang-dxc"), extra_args=ExtraCompilerArgs
+                "%dxc_target",
+                FindTool("clang-dxc"),
+                extra_args=ExtraCompilerArgs,
+                launcher=compiler_launcher,
             )
         )
         tools.append(
             ToolSubst(
-                "%dxc_target_lib", FindTool("clang-dxc"), extra_args=ExtraCompilerArgs
+                "%dxc_target_lib",
+                FindTool("clang-dxc"),
+                extra_args=ExtraCompilerArgs,
+                launcher=compiler_launcher,
             )
         )
     HLSLCompiler = "Clang"
 else:
     tools.append(
-        ToolSubst("%dxc_target", config.offloadtest_dxc, extra_args=ExtraCompilerArgs)
+        ToolSubst(
+            "%dxc_target",
+            config.offloadtest_dxc,
+            extra_args=ExtraCompilerArgs,
+            launcher=compiler_launcher,
+        )
     )
     # %dxc_target_lib is the DXIL-library variant: tests pass `-T lib_6_5`
     # (or similar) to emit a library with multiple entry points, which is
@@ -430,7 +479,10 @@ else:
     # the test reader can tell at a glance.
     tools.append(
         ToolSubst(
-            "%dxc_target_lib", config.offloadtest_dxc, extra_args=ExtraCompilerArgs
+            "%dxc_target_lib",
+            config.offloadtest_dxc,
+            extra_args=ExtraCompilerArgs,
+            launcher=compiler_launcher,
         )
     )
     HLSLCompiler = "DXC"

@@ -56,6 +56,16 @@ endfunction()
 
 option(OFFLOADTEST_ENABLE_DEBUG "Enable available runtime debug layers (defaults On)." ON)
 option(OFFLOADTEST_ENABLE_VALIDATION "Enable available runtime validation layers (defaults Off)." OFF)
+set(OFFLOADTEST_SHADER_ANALYZER "" CACHE FILEPATH
+    "Shader analysis executable to run on each offloader input (empty disables analysis).")
+option(OFFLOADTEST_ENABLE_PROFILING "Enable time tracing of test commands." OFF)
+set(OFFLOADTEST_PROFILING_MODE "all" CACHE STRING
+    "Test commands to profile: compile-time, runtime, or all.")
+set_property(CACHE OFFLOADTEST_PROFILING_MODE PROPERTY STRINGS compile-time runtime all)
+if (NOT OFFLOADTEST_PROFILING_MODE MATCHES "^(compile-time|runtime|all)$")
+  message(FATAL_ERROR
+    "OFFLOADTEST_PROFILING_MODE must be compile-time, runtime, or all.")
+endif()
 
 list(APPEND OFFLOADTEST_DEPS
   api-query
@@ -105,7 +115,8 @@ endif()
 
 llvm_canonicalize_cmake_booleans(OFFLOADTEST_TEST_CLANG
                                  OFFLOADTEST_ENABLE_DEBUG
-                                 OFFLOADTEST_ENABLE_VALIDATION)
+                                 OFFLOADTEST_ENABLE_VALIDATION
+                                 OFFLOADTEST_ENABLE_PROFILING)
 
 foreach(platform ${platforms_to_test})
   set(TEST_${platform} False)
@@ -114,6 +125,10 @@ endforeach()
 # Because this path comes in from a user, we need to normalize it before
 # expanding it into lit.
 cmake_path(SET DXC_DIR NORMALIZE "${DXC_DIR}")
+if (OFFLOADTEST_SHADER_ANALYZER)
+  cmake_path(ABSOLUTE_PATH OFFLOADTEST_SHADER_ANALYZER
+    BASE_DIRECTORY "${CMAKE_BINARY_DIR}" NORMALIZE)
+endif()
 
 # The lit.site.cfg.py.in templates expect @OFFLOADTEST_TEST_ROOT@ — the
 # directory containing test/lit.cfg.py. In an in-tree build that's the
@@ -275,6 +290,7 @@ install(PROGRAMS ${OFFLOADTEST_SOURCE_DIR}/utils/configure-test-suite.py
   COMPONENT offload-test-suite)
 
 install(PROGRAMS ${OFFLOADTEST_SOURCE_DIR}/utils/generate_test_groups.py
+                 ${OFFLOADTEST_SOURCE_DIR}/utils/profile_command.py
   DESTINATION ${OFFLOADTEST_INSTALL_TESTDIR}/utils
   COMPONENT offload-test-suite)
 

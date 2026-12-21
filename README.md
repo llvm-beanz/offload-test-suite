@@ -116,11 +116,35 @@ Analysis runs on the original binary before any API-specific conversion. Tool
 launch errors and nonzero exits fail the offloader, and tool diagnostics remain
 visible. Time traces include an `AnalyzeShader` scope for each invocation.
 
+To enable analysis for lit targets, configure CMake with
+`-DOFFLOADTEST_SHADER_ANALYZER=/absolute/path/to/shader-analyzer`.
+The default is empty (disabled). Lit passes this path to every `%offloader`
+command; choose an analyzer compatible with the binaries produced by the suites
+you run. An explicit `-shader-analyzer=` in a test disables analysis for that
+command, and an explicit nonempty path overrides the configured analyzer.
+Installed distributions accept the equivalent `--shader-analyzer=<path>` option
+in `configure-test-suite.py`.
+
 ## Profiling offloader
 
 Pass `-time-trace=<path>` to `offloader` to write an LLVM time trace that can be
 opened in Perfetto or a Chrome trace viewer. The tracing times measure CPU wall
 clock time and may exhibit some noise due to API overhead.
+
+To collect traces while running lit tests, configure CMake with
+`-DOFFLOADTEST_ENABLE_PROFILING=ON`. Profiling is off by default.
+`-DOFFLOADTEST_PROFILING_MODE=compile-time|runtime|all` selects which commands to
+profile (default: `all`).
+
+Lit adds `-ftime-trace=<path>` to compiler commands and `-time-trace=<path>` to
+offloader commands for the selected mode. Each invocation gets a separate
+`compile-*/trace.json` or `runtime-*/trace.json` beneath the test's
+`Output/<test-name>.tmp.profiles` directory in the build tree. Existing explicit
+trace options in a test are preserved instead of adding another option.
+Each automatically collected trace has a `command.json` sidecar recording the
+exact argument list, working directory, and compiler output file. Output paths
+using the test's temporary filename prefix are normalized to `%t`, allowing the
+same compile step to be identified across build directories and compilers.
 
 # Failing tests
 

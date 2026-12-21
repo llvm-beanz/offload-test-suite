@@ -22,6 +22,9 @@ config.offloadtest_enable_metal = @TEST_mtl@
 config.offloadtest_os = "@CMAKE_SYSTEM_NAME@"
 config.offloadtest_enable_debug = @OFFLOADTEST_ENABLE_DEBUG@
 config.offloadtest_enable_validation = @OFFLOADTEST_ENABLE_VALIDATION@
+config.offloadtest_shader_analyzer = r"@OFFLOADTEST_SHADER_ANALYZER@"
+config.offloadtest_enable_profiling = @OFFLOADTEST_ENABLE_PROFILING@
+config.offloadtest_profiling_mode = "@OFFLOADTEST_PROFILING_MODE@"
 
 import lit.llvm
 lit.llvm.initialize(lit_config, config)
