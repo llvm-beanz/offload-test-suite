@@ -1,0 +1,203 @@
+#--- source.hlsl
+
+// Profiling workload: an int8 3x3 convolution layer, as in quantized CNN
+// inference (the shape of a ResNet-50 stage 1 layer).
+//
+// Input: 4 images, 56x56 pixels, 64 channels, NHWC, 4 int8 channels packed
+// per uint. Weights: 64 output channels x 3x3 x 64 input channels, packed
+// the same way. Padding is 1, so the output is also 56x56x64.
+//
+// Each group handles an 8x8 pixel tile of one image. The tile plus a
+// 1-pixel border is staged in groupshared memory. The group is 8x8x4
+// threads: each thread computes one pixel's results for 16 output channels,
+// using dot4add_i8packed (4 multiply-adds per call; 2,304 calls per thread).
+// The 32-bit sums are then requantized as a real layer would: scaled, ReLU,
+// clamped to 0-127 and packed back into int8.
+//
+// The input and weight buffers are zero-filled and random bytes are added
+// as they are read. Integer math makes the result exact on every device.
+// Each group writes one checksum of its output to GroupHash;
+// gen_expected.py computes the expected values.
+
+#define BATCH 4
+#define SIZE 56
+#define TILE 8
+#define TILES (SIZE / TILE)
+#define PACKS 16 // 64 channels / 4 per uint, for both inputs and outputs
+#define OUT_PER_THREAD 16
+#define HALO (TILE + 2)
+
+[[vk::binding(0)]] StructuredBuffer<uint> Input : register(t0);
+[[vk::binding(1)]] StructuredBuffer<uint> Weights : register(t1);
+[[vk::binding(2)]] RWStructuredBuffer<uint> Output : register(u0);
+[[vk::binding(3)]] RWStructuredBuffer<uint> GroupHash : register(u1);
+
+groupshared uint Tile[HALO * HALO * PACKS];
+groupshared uint Partial[TILE * TILE * 4];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+[numthreads(TILE, TILE, 4)]
+void main(uint3 GroupID : SV_GroupID, uint3 GTID : SV_GroupThreadID,
+          uint GIndex : SV_GroupIndex) {
+  const uint Image = GroupID.z;
+  const int X0 = int(GroupID.x * TILE);
+  const int Y0 = int(GroupID.y * TILE);
+
+  // Stage the input tile and its border; zeros outside the image.
+  for (uint I = GIndex; I < HALO * HALO * PACKS; I += TILE * TILE * 4) {
+    uint P = I / PACKS;
+    uint C = I % PACKS;
+    int Y = Y0 + int(P / HALO) - 1;
+    int X = X0 + int(P % HALO) - 1;
+    uint V = 0;
+    if (X >= 0 && X < SIZE && Y >= 0 && Y < SIZE) {
+      uint Index = ((Image * SIZE + uint(Y)) * SIZE + uint(X)) * PACKS + C;
+      V = Input[Index] + Hash(Index);
+    }
+    Tile[I] = V;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  const uint OC0 = GTID.z * OUT_PER_THREAD;
+  int Acc[OUT_PER_THREAD];
+  [unroll] for (uint O = 0; O < OUT_PER_THREAD; ++O)
+    Acc[O] = 0;
+
+  for (uint KY = 0; KY < 3; ++KY) {
+    for (uint KX = 0; KX < 3; ++KX) {
+      const uint TileBase = ((GTID.y + KY) * HALO + GTID.x + KX) * PACKS;
+      for (uint C = 0; C < PACKS; ++C) {
+        const uint A = Tile[TileBase + C];
+        [unroll] for (uint O = 0; O < OUT_PER_THREAD; ++O) {
+          uint WIndex = (((OC0 + O) * 3 + KY) * 3 + KX) * PACKS + C;
+          uint W = Weights[WIndex] + Hash(WIndex + 0x9e3779b9u);
+          Acc[O] = dot4add_i8packed(A, W, Acc[O]);
+        }
+      }
+    }
+  }
+
+  // Requantize: scale by 3/8192, ReLU, clamp, and pack 4 channels per uint.
+  const uint Pixel = (Image * SIZE + uint(Y0) + GTID.y) * SIZE + uint(X0) + GTID.x;
+  uint H = 0;
+  [unroll] for (uint J = 0; J < OUT_PER_THREAD / 4; ++J) {
+    uint Packed = 0;
+    [unroll] for (uint B = 0; B < 4; ++B) {
+      int Q = clamp((Acc[J * 4 + B] * 3) >> 13, 0, 127);
+      Packed |= uint(Q) << (8 * B);
+    }
+    uint Index = Pixel * PACKS + GTID.z * (OUT_PER_THREAD / 4) + J;
+    Output[Index] = Packed;
+    H += Packed * Hash(Index);
+  }
+
+  // Order-independent reduction of the per-thread checksums.
+  Partial[GIndex] = H;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = TILE * TILE * 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupHash[(Image * TILES + GroupID.y) * TILES + GroupID.x] = Partial[0];
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [7, 7, 4]
+Buffers:
+  - Name: Input
+    Format: UInt32
+    FillSize: 802816 # 4 x 56 x 56 x 16 packed uints x 4 bytes
+  - Name: Weights
+    Format: UInt32
+    FillSize: 36864 # 64 x 3 x 3 x 16 packed uints x 4 bytes
+  - Name: Output
+    Format: UInt32
+    FillSize: 802816
+  - Name: GroupHash
+    Format: UInt32
+    FillSize: 784 # 196 groups
+  - Name: ExpectedGroupHash
+    Format: UInt32
+    Data: [
+      835019947, 330287104, 3000601882, 3215960651, 2020969101, 1342896159, 4128250120, 3134643999,
+      2809160081, 1973951241, 3595890527, 2585393139, 1890286343, 1239366689, 4058682826, 2481483564,
+      1927840, 3787069552, 2010938718, 1187558963, 875617968, 3297764150, 3925407804, 2500330268,
+      122311658, 1835802655, 3645860730, 1775749198, 3054115513, 2562973459, 1331620074, 785148917,
+      3739708875, 2731744129, 1684254783, 3824659500, 1504247486, 2650864013, 3814107751, 191637052,
+      4081976388, 283286935, 1657767516, 952379338, 101720250, 2284302794, 998841241, 2312747992,
+      3592544053, 4063457163, 3465692915, 1892597592, 435127250, 45884752, 1102639103, 2405569157,
+      2935104182, 3758552319, 798689116, 3911808612, 2903043725, 3446191204, 812718973, 808718392,
+      1094045334, 2249162083, 2588708158, 2439909802, 1008115580, 1504510947, 1593686195, 3547476763,
+      2795122853, 4034810244, 888057828, 1594059536, 1624070924, 90914487, 1323986870, 2311554762,
+      2052264925, 1122164265, 2977782869, 1555475882, 3894327400, 752451614, 2145298479, 1064061666,
+      1235683434, 2328664523, 908697805, 2308462221, 2057815506, 3395210650, 592414155, 209105800,
+      2837800473, 416450423, 878308284, 1588779888, 1272035528, 105627378, 3072764296, 1891937650,
+      3862182777, 2695987848, 2280511590, 4227049448, 1841692128, 4080700467, 310236273, 3204394363,
+      976347364, 2095878702, 3997238153, 1683457245, 310630003, 3899136135, 3377748924, 2158292665,
+      2955963811, 3429522923, 3272040965, 2436817598, 1143134879, 2146714121, 1504150017, 791962281,
+      47085360, 1929321042, 1257179607, 451646973, 3650176133, 11064934, 1787445647, 1889621937,
+      3772658432, 1565879025, 524779009, 3428030281, 3850632764, 3535139950, 1527080796, 2334087806,
+      3681953038, 98810793, 3162647261, 2363185062, 3379223381, 2688386558, 379635922, 3089438477,
+      3331448895, 3701969071, 2914039463, 2828010156, 2796173878, 3691342241, 466404771, 3938249121,
+      1051817022, 1556137550, 3090119041, 411345342, 3372124220, 2476143663, 4007430347, 3364689525,
+      3604650799, 3631639043, 1949231867, 2933486949, 673993558, 2323276655, 2751913260, 4255295348,
+      2957026846, 3527539827, 3233592351, 3736541755, 635201955, 2637199399, 1558193140, 3906153021,
+      1171948281, 3782491301, 2349548165, 1378129021, 3925003564, 1670840485, 3074373055, 219744713,
+      4119678620, 2843065578, 1463789201, 4194331403
+    ]
+Results:
+  - Result: GroupHash
+    Rule: BufferExact
+    Actual: GroupHash
+    Expected: ExpectedGroupHash
+DescriptorSets:
+  - Resources:
+    - Name: Input
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Weights
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Output
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: GroupHash
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_4 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

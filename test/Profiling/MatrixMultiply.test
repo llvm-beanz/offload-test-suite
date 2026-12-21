@@ -1,0 +1,208 @@
+#--- source.hlsl
+
+// Profiling workload: register-blocked, groupshared-tiled matrix multiply.
+//
+// C = A * B for 1024x1024 float matrices. Each 16x16 thread group computes a
+// 64x64 block of C, stepping through K in tiles of 16 that are staged in
+// groupshared memory. Each thread accumulates a 4x4 block in registers.
+//
+// A and B are zero-filled buffers. A small integer pattern is added to every
+// element as it is loaded, so the shader still reads both matrices from
+// memory but the data is not uniform. Every product and partial sum is a
+// small integer (|sum| <= 73728 < 2^24), so the result is exact in float no
+// matter how the compiler orders or contracts the arithmetic.
+//
+// Each group writes one checksum of its block of C to GroupHash.
+// gen_expected.py computes the expected checksums.
+
+#define N 1024
+#define TILE_K 16
+#define BLOCK 64
+#define THREADS 16
+
+[[vk::binding(0)]] StructuredBuffer<float> A : register(t0);
+[[vk::binding(1)]] StructuredBuffer<float> B : register(t1);
+[[vk::binding(2)]] RWStructuredBuffer<float> C : register(u0);
+[[vk::binding(3)]] RWStructuredBuffer<uint> GroupHash : register(u1);
+
+groupshared float As[TILE_K * BLOCK]; // [k][row]
+groupshared float Bs[TILE_K * BLOCK]; // [k][col]
+groupshared uint Partial[THREADS * THREADS];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+float PatternA(uint Row, uint K) {
+  return float(int((Row * 7 + K * 13 + 3) % 17) - 8);
+}
+
+float PatternB(uint K, uint Col) {
+  return float(int((K * 11 + Col * 5 + 1) % 19) - 9);
+}
+
+[numthreads(THREADS, THREADS, 1)]
+void main(uint3 GroupID : SV_GroupID, uint3 GTID : SV_GroupThreadID,
+          uint GIndex : SV_GroupIndex) {
+  const uint Row0 = GroupID.y * BLOCK;
+  const uint Col0 = GroupID.x * BLOCK;
+
+  float Acc[4][4];
+  [unroll] for (uint I = 0; I < 4; ++I)
+    [unroll] for (uint J = 0; J < 4; ++J)
+      Acc[I][J] = 0.0;
+
+  for (uint K0 = 0; K0 < N; K0 += TILE_K) {
+    // Stage a 64x16 tile of A and a 16x64 tile of B: 4 elements per thread.
+    [unroll] for (uint L = 0; L < 4; ++L) {
+      uint E = GIndex + L * THREADS * THREADS;
+
+      uint ARow = E / TILE_K;
+      uint AK = E % TILE_K;
+      As[AK * BLOCK + ARow] = A[(Row0 + ARow) * N + K0 + AK] +
+                              PatternA(Row0 + ARow, K0 + AK);
+
+      uint BK = E / BLOCK;
+      uint BCol = E % BLOCK;
+      Bs[BK * BLOCK + BCol] = B[(K0 + BK) * N + Col0 + BCol] +
+                              PatternB(K0 + BK, Col0 + BCol);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint KK = 0; KK < TILE_K; ++KK) {
+      float AV[4];
+      float BV[4];
+      [unroll] for (uint I = 0; I < 4; ++I)
+        AV[I] = As[KK * BLOCK + GTID.y + I * THREADS];
+      [unroll] for (uint J = 0; J < 4; ++J)
+        BV[J] = Bs[KK * BLOCK + GTID.x + J * THREADS];
+      [unroll] for (uint I = 0; I < 4; ++I)
+        [unroll] for (uint J = 0; J < 4; ++J)
+          Acc[I][J] += AV[I] * BV[J];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  uint H = 0;
+  [unroll] for (uint I = 0; I < 4; ++I) {
+    [unroll] for (uint J = 0; J < 4; ++J) {
+      uint Index = (Row0 + GTID.y + I * THREADS) * N + Col0 + GTID.x + J * THREADS;
+      C[Index] = Acc[I][J];
+      H += uint(int(Acc[I][J])) * Hash(Index);
+    }
+  }
+
+  // Order-independent reduction of the per-thread checksums.
+  Partial[GIndex] = H;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = THREADS * THREADS / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupHash[GroupID.y * (N / BLOCK) + GroupID.x] = Partial[0];
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [16, 16, 1]
+Buffers:
+  - Name: A
+    Format: Float32
+    FillSize: 4194304 # 1024 x 1024 x 4 bytes
+  - Name: B
+    Format: Float32
+    FillSize: 4194304
+  - Name: C
+    Format: Float32
+    FillSize: 4194304
+  - Name: GroupHash
+    Format: UInt32
+    FillSize: 1024 # 256 groups
+  - Name: ExpectedGroupHash
+    Format: UInt32
+    Data: [
+      3337107986, 2485435034, 712279585, 2286729482, 1968799047, 3593719177, 2045481432, 2365907198,
+      4157461389, 1973346572, 2978001201, 1102024149, 3455259592, 2888793629, 2434625945, 3207559041,
+      2458018575, 4121089590, 958012960, 2186920469, 1105643923, 1669920319, 1529518600, 1690229627,
+      2462789228, 2165662015, 3878471623, 1847359995, 4252097499, 4177086356, 1277912305, 446520245,
+      1780572363, 158907594, 3357786051, 2264224018, 1381836535, 2208931963, 2855372206, 112994542,
+      786763004, 2460452197, 1532536767, 1165487168, 2029324902, 3774451066, 3666346232, 218919668,
+      2111697847, 162295012, 272756255, 2021903138, 3353229554, 3267007967, 1144276543, 381099883,
+      1128697914, 213822381, 2547072459, 430388288, 1255919155, 3437139468, 981603217, 3118228051,
+      238757528, 1250125393, 1951842288, 2650009874, 1048847046, 4143368647, 1570078557, 2347147313,
+      764260122, 3245816482, 2184711635, 2772069267, 3873638401, 378040545, 3751977333, 3899018200,
+      3910171290, 1433425773, 3209979808, 2870883897, 2938401164, 2295822120, 3263567063, 560714847,
+      3138400453, 3391059322, 2578024509, 2524634405, 2226677175, 2247846655, 1592551029, 1890888766,
+      677906267, 997769817, 1124823786, 1470108656, 569986894, 3186655573, 4006377709, 959227479,
+      1026719426, 239181740, 2906243974, 130157484, 1098651152, 2513142732, 247823122, 3508499343,
+      65540657, 1161006400, 4270486261, 995378482, 3699909707, 3298857470, 1696745997, 2284949060,
+      1941728644, 2343525697, 2972124208, 385952798, 3556567143, 4131586210, 2665161139, 3834396153,
+      1003697923, 1030751526, 1820430225, 3180309411, 4249517032, 335027468, 4232522394, 881492085,
+      1840569370, 1302635120, 154478604, 2254528368, 749791538, 397854466, 1654288829, 4238243394,
+      1956774941, 852083297, 3356402142, 3994309804, 2433043542, 3001235158, 1791085304, 1223129601,
+      1822242619, 2586167767, 849281232, 1571454137, 2733599788, 3217956667, 34292790, 2027032317,
+      1829061880, 2938830070, 1136732552, 3826409374, 2707274396, 691050998, 1666629751, 1741448892,
+      1120359693, 4182951631, 699206499, 3914721839, 164225551, 3763390661, 756121864, 3719449710,
+      2365383951, 2708744692, 2852221245, 3724338451, 3236743397, 4237001963, 418715791, 1754545638,
+      2402997633, 440355658, 1825077679, 2006214307, 3228758520, 1879556112, 193722830, 3701490771,
+      1545947209, 2304719214, 1729210804, 382298566, 1901835569, 3266601068, 2015679732, 2758522218,
+      2017670727, 2287193352, 545338141, 1088127762, 345707001, 2208463807, 3356163265, 2724470759,
+      2802808484, 2456889755, 3754239391, 1615469095, 308688845, 309657988, 75262468, 2254262091,
+      832299946, 3486722619, 1804681019, 2410973761, 1832459499, 387598803, 1245342145, 3474696847,
+      2943354288, 811064930, 2748328417, 2722950435, 2724742913, 71046683, 3710930238, 2170276439,
+      1803897494, 1057385734, 418828197, 3269744490, 1679603146, 3921926417, 4164463173, 1710269797,
+      2672863679, 3380237023, 2874989621, 3481594606, 2393525944, 945392120, 3985868246, 4101415292,
+      2105967389, 2211368043, 2315375574, 306476272, 2906599053, 35390254, 1654213266, 1115292795
+    ]
+Results:
+  - Result: GroupHash
+    Rule: BufferExact
+    Actual: GroupHash
+    Expected: ExpectedGroupHash
+DescriptorSets:
+  - Resources:
+    - Name: A
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: B
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: C
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: GroupHash
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

@@ -1,0 +1,258 @@
+#--- source.hlsl
+
+// Profiling workload: block-level inclusive prefix sum (the first pass of a
+// GPU scan or stream compaction) over 16M 32-bit integers.
+//
+// Each of the 256 thread groups scans its own 65,536-element block in 64
+// steps of 1,024 elements, carrying a running total between steps. Within a
+// step each thread sums 4 consecutive elements, WavePrefixSum and
+// WaveActiveSum combine the threads of a wave, and groupshared memory
+// combines the waves. Each group also writes its block total to GroupSums,
+// which a second pass would scan.
+//
+// Waves are ordered by their first lane's group index, ranked through
+// groupshared memory, so the result doesn't depend on how a device assigns
+// threads to waves or on its wave size (any power of two from 4 to 128).
+//
+// The input buffer is zero-filled and a pattern (0-255 per element) is added
+// as it is read. Integer math makes the result exact on every device.
+// GroupSums and a checksum of each block's output (GroupHash) are checked;
+// gen_expected.py computes the expected values.
+
+#define ELEMENTS (1u << 24)
+#define GROUPS 256
+#define THREADS 256
+#define ITEMS 4
+#define PER_GROUP (ELEMENTS / GROUPS)
+#define PER_STEP (THREADS * ITEMS)
+#define MAX_WAVES (THREADS / 4)
+
+[[vk::binding(0)]] StructuredBuffer<uint> In : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<uint> Out : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<uint> GroupSums : register(u1);
+[[vk::binding(3)]] RWStructuredBuffer<uint> GroupHash : register(u2);
+
+groupshared uint Mark[THREADS];
+groupshared uint WaveTotals[MAX_WAVES];
+groupshared uint Partial[THREADS];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+[numthreads(THREADS, 1, 1)]
+void main(uint3 GroupID : SV_GroupID, uint GIndex : SV_GroupIndex) {
+  const uint LaneCount = WaveGetLaneCount();
+  const uint Lane = WaveGetLaneIndex();
+  const uint NumWaves = THREADS / LaneCount;
+
+  // Rank this wave among the group's waves by its first lane's group index.
+  const uint First = WaveReadLaneFirst(GIndex);
+  Mark[GIndex] = GIndex == First ? 1 : 0;
+  GroupMemoryBarrierWithGroupSync();
+  uint Rank = 0;
+  for (uint I = 0; I < First; ++I)
+    Rank += Mark[I];
+  const uint Slot = Rank * LaneCount + Lane;
+
+  const uint Base = GroupID.x * PER_GROUP;
+  uint Running = 0;
+  uint H = 0;
+
+  for (uint Step = 0; Step < PER_GROUP / PER_STEP; ++Step) {
+    const uint E0 = Base + Step * PER_STEP + Slot * ITEMS;
+
+    // Inclusive scan of this thread's elements, in registers.
+    uint V[ITEMS];
+    uint Sum = 0;
+    [unroll] for (uint J = 0; J < ITEMS; ++J) {
+      Sum += In[E0 + J] + (Hash(E0 + J) & 0xFFu);
+      V[J] = Sum;
+    }
+
+    const uint WavePrefix = WavePrefixSum(Sum);
+    const uint WaveTotal = WaveActiveSum(Sum);
+    if (Lane == 0)
+      WaveTotals[Rank] = WaveTotal;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint WaveBase = 0;
+    uint StepTotal = 0;
+    for (uint W = 0; W < NumWaves; ++W) {
+      uint T = WaveTotals[W];
+      if (W < Rank)
+        WaveBase += T;
+      StepTotal += T;
+    }
+
+    const uint Offset = Running + WaveBase + WavePrefix;
+    [unroll] for (uint J = 0; J < ITEMS; ++J) {
+      uint Value = Offset + V[J];
+      Out[E0 + J] = Value;
+      H += Value * Hash(E0 + J);
+    }
+
+    Running += StepTotal;
+    // WaveTotals is rewritten next step.
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  // Order-independent reduction of the per-thread checksums.
+  Partial[GIndex] = H;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0) {
+    GroupSums[GroupID.x] = Running;
+    GroupHash[GroupID.x] = Partial[0];
+  }
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [256, 1, 1]
+Buffers:
+  - Name: In
+    Format: UInt32
+    FillSize: 67108864 # 16M x 4 bytes
+  - Name: Out
+    Format: UInt32
+    FillSize: 67108864
+  - Name: GroupSums
+    Format: UInt32
+    FillSize: 1024 # 256 groups
+  - Name: GroupHash
+    Format: UInt32
+    FillSize: 1024
+  - Name: ExpectedGroupSums
+    Format: UInt32
+    Data: [
+      8367771, 8332539, 8360950, 8364673, 8371831, 8350626, 8372032, 8338360,
+      8325533, 8369511, 8330168, 8361689, 8365107, 8344958, 8371232, 8349091,
+      8357660, 8354620, 8353915, 8371429, 8358292, 8346499, 8375401, 8347761,
+      8360146, 8356861, 8358220, 8334992, 8365413, 8375868, 8338912, 8366526,
+      8356545, 8349842, 8329600, 8356137, 8338791, 8367022, 8357762, 8359429,
+      8357574, 8374584, 8389123, 8346489, 8349480, 8367145, 8347985, 8325724,
+      8346886, 8368407, 8345835, 8337087, 8312212, 8324318, 8358243, 8370592,
+      8329340, 8355534, 8352354, 8372542, 8346332, 8389034, 8360773, 8346305,
+      8336334, 8368266, 8376015, 8347400, 8335821, 8366390, 8354858, 8376280,
+      8329485, 8359409, 8344658, 8392100, 8353438, 8365292, 8336194, 8402670,
+      8366019, 8383476, 8368153, 8365383, 8357141, 8375776, 8341662, 8343594,
+      8360912, 8353094, 8353303, 8364354, 8346358, 8357868, 8338212, 8361974,
+      8337794, 8354443, 8326200, 8393443, 8359519, 8350085, 8351710, 8328276,
+      8367763, 8382576, 8324928, 8363849, 8337795, 8368291, 8338414, 8354478,
+      8353558, 8350167, 8367287, 8343904, 8378384, 8360949, 8322029, 8396298,
+      8327790, 8366101, 8355972, 8348493, 8362331, 8352874, 8345815, 8365037,
+      8354635, 8351163, 8346562, 8332512, 8345723, 8363881, 8356532, 8380363,
+      8328596, 8325603, 8367288, 8371771, 8328411, 8371954, 8374696, 8363849,
+      8399751, 8347869, 8360499, 8366187, 8347343, 8398939, 8345788, 8373264,
+      8359792, 8359780, 8373734, 8357252, 8374755, 8329710, 8400717, 8336479,
+      8372794, 8369503, 8339123, 8369904, 8363351, 8343356, 8375190, 8351875,
+      8346744, 8374777, 8351006, 8366429, 8337014, 8392514, 8322029, 8355286,
+      8352344, 8374587, 8339953, 8351757, 8355825, 8378067, 8371870, 8333219,
+      8318827, 8359506, 8359045, 8344906, 8363053, 8338817, 8361292, 8369649,
+      8348596, 8359480, 8337884, 8381014, 8372915, 8338135, 8357226, 8361918,
+      8331262, 8318589, 8360030, 8357775, 8339466, 8349674, 8352995, 8353958,
+      8353912, 8337844, 8368144, 8364912, 8337579, 8334619, 8373589, 8344273,
+      8383032, 8317178, 8353049, 8374360, 8362467, 8368726, 8329924, 8330710,
+      8347523, 8336833, 8344193, 8374220, 8358648, 8347424, 8335588, 8370722,
+      8335706, 8349504, 8320102, 8365633, 8332378, 8357064, 8363216, 8385157,
+      8334073, 8374920, 8329600, 8368286, 8373484, 8353847, 8330807, 8349415,
+      8340346, 8376557, 8360962, 8357905, 8315143, 8351194, 8334744, 8377674
+    ]
+  - Name: ExpectedGroupHash
+    Format: UInt32
+    Data: [
+      3725433289, 253460322, 4182311818, 751057133, 1340503661, 300460849, 4211106793, 1122828084,
+      3428116192, 3672448747, 278632695, 2604173320, 696898512, 2303829491, 3326435323, 3996502566,
+      902547782, 2186929179, 920752658, 3113590564, 874953555, 1357029707, 3202592438, 184528142,
+      3931754784, 1679671294, 3335104919, 1461670732, 208408652, 467100919, 2131257702, 954524369,
+      2019116447, 2283836470, 1185725899, 2572075238, 3775284170, 1516779025, 827471310, 3077380123,
+      1755988036, 2093162377, 1577902689, 1207730634, 2268334675, 2886448156, 3569844606, 1843825098,
+      1668369621, 3875318794, 3499912795, 4197200471, 2037215240, 3684143387, 2685175163, 2711839218,
+      3179811800, 2579459966, 2247925115, 1139711871, 1828330768, 1230783024, 1140472792, 3601397558,
+      3487437197, 2579703969, 2852354792, 1285650985, 4059428321, 41698092, 1907169697, 272334061,
+      2712923166, 3949559947, 1393468538, 1465916887, 481432657, 775889779, 900731648, 1768045790,
+      1638765607, 1982395499, 1057844354, 4029378330, 1950784625, 1055690778, 667137382, 2935710179,
+      1682576440, 1238416489, 2240247411, 1673525965, 2845596841, 1770608568, 2625631679, 4108378933,
+      1714890233, 3686699119, 3842720916, 928700019, 708955232, 1170714788, 3001577942, 1819425590,
+      3384305972, 4100860408, 2690024359, 3482914799, 1559350810, 1760897537, 70800133, 744800575,
+      3510714597, 411373351, 4186185069, 2060707608, 362079897, 26795906, 3231759048, 4185684158,
+      3737308205, 1274852273, 319218635, 3759537895, 3086783968, 1706342700, 2056164669, 4193869365,
+      2414011854, 4052519030, 1120057867, 2106113138, 1273143218, 3439215295, 2047637235, 999260971,
+      2112443231, 3032525226, 2838215648, 3265583334, 463082376, 1134681983, 1356469008, 1292512142,
+      2158528942, 281430855, 2950947723, 1138594934, 512020035, 3043060829, 4028701599, 3170272348,
+      4202910713, 2002924817, 2055986468, 1651097929, 1254899760, 1398871380, 512349216, 2399644159,
+      2956656101, 731688177, 1199915836, 1634009135, 3025305938, 98731586, 683708121, 312966400,
+      1721440128, 2062645653, 1245666488, 2394793538, 1029339071, 13256143, 3301946043, 1968858317,
+      3763849953, 1819491112, 3458227208, 982121831, 736219733, 3484496465, 523875498, 2494140171,
+      25028347, 362577966, 2992198473, 2654867804, 1645796854, 2409869215, 3111083729, 1762858599,
+      2647843443, 497134256, 2240656178, 294491347, 1270430655, 1425691869, 349811101, 109150810,
+      1641054888, 3348362510, 2823446709, 1182672049, 2984789531, 3297128629, 3941346261, 2658603295,
+      3491420938, 588844904, 2536685884, 2902190435, 3734955673, 1193492676, 3199766595, 4030248805,
+      2600568222, 1357785341, 3455570436, 1081127593, 1361573859, 2365430952, 2482560520, 4255516553,
+      863894970, 4057254096, 3809030104, 2664658399, 3731205119, 502724020, 306421511, 2693223448,
+      408402418, 50717140, 2766524557, 567798488, 151551155, 2848296915, 1142369351, 2369282885,
+      514722886, 3653200127, 1719729009, 3418081104, 2977835960, 708205552, 3197774736, 2006422552,
+      2548818830, 3218001523, 3904274823, 3834145214, 104289299, 4109864701, 3038387238, 1888923788
+    ]
+Results:
+  - Result: GroupSums
+    Rule: BufferExact
+    Actual: GroupSums
+    Expected: ExpectedGroupSums
+  - Result: GroupHash
+    Rule: BufferExact
+    Actual: GroupHash
+    Expected: ExpectedGroupHash
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupSums
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: GroupHash
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+...
+#--- end
+
+# Bug: https://github.com/llvm/offload-test-suite/issues/960
+# XFAIL: Metal
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

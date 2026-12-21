@@ -1,0 +1,263 @@
+#--- source.hlsl
+
+// Profiling workload: batched 1024-point complex FFTs, as used for ocean
+// surface simulation, convolution and audio processing.
+//
+// Each of the 1,024 thread groups transforms one row with a radix-4 Stockham
+// FFT (5 stages, one radix-4 butterfly per thread per stage), ping-ponging
+// between two halves of a groupshared buffer. It writes the spectrum out,
+// then runs the inverse FFT on it in the same group.
+//
+// Each row's input is a sum of 4 cosines with per-row frequencies,
+// amplitudes and phases, so its exact spectrum is known: 8 nonzero bins.
+// The input buffer is zero-filled and the signal is added as it is read.
+// The shader checks its own results, within tolerances well above float
+// rounding error but far below the size of any real mistake:
+//   - every spectrum bin is within 0.25 of the exact value (peaks are 128
+//     to 512);
+//   - the inverse FFT reproduces the input within 0.001 (inputs are at
+//     most 4).
+// Each group writes how many values failed (expected 0) and how many
+// spectral peaks it found (expected 8).
+
+#define N 1024
+#define THREADS (N / 4)
+#define TONES 4
+#define PI 3.14159265358979
+
+[[vk::binding(0)]] StructuredBuffer<float2> In : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<float2> Spectrum : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<uint> Errors : register(u1);
+[[vk::binding(3)]] RWStructuredBuffer<uint> Peaks : register(u2);
+
+// Two N-element halves, used alternately as source and destination.
+groupshared float Re[2 * N];
+groupshared float Im[2 * N];
+groupshared uint ErrorCount[THREADS];
+groupshared uint PeakCount[THREADS];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+struct Tone {
+  uint Frequency; // in bins, 1 to 500, distinct within a row
+  float Amplitude;
+  float Phase;
+};
+
+Tone GetTone(uint Row, uint J) {
+  uint H = Hash(Row * TONES + J);
+  Tone T;
+  T.Frequency = 1 + J * 125 + H % 125;
+  T.Amplitude = 0.25 + float((H >> 8) & 255u) / 256.0 * 0.75;
+  T.Phase = float((H >> 16) & 1023u) * (2.0 * PI / 1024.0);
+  return T;
+}
+
+float Signal(uint Row, uint Sample) {
+  float S = 0;
+  for (uint J = 0; J < TONES; ++J) {
+    Tone T = GetTone(Row, J);
+    // Reduce the angle before cos() so precision doesn't depend on Sample.
+    S += T.Amplitude *
+         cos(2.0 * PI * float((T.Frequency * Sample) % N) / N + T.Phase);
+  }
+  return S;
+}
+
+float2 ExactBin(uint Row, uint K) {
+  float2 E = float2(0, 0);
+  for (uint J = 0; J < TONES; ++J) {
+    Tone T = GetTone(Row, J);
+    float Scale = T.Amplitude * N / 2;
+    if (K == T.Frequency)
+      E += Scale * float2(cos(T.Phase), sin(T.Phase));
+    if (K == N - T.Frequency)
+      E += Scale * float2(cos(T.Phase), -sin(T.Phase));
+  }
+  return E;
+}
+
+float2 ComplexMul(float2 A, float2 B) {
+  return float2(A.x * B.x - A.y * B.y, A.x * B.y + A.y * B.x);
+}
+
+// Radix-4 Stockham FFT over the half of Re/Im starting at Src. Dir is -1 for
+// the forward transform and +1 for the (unscaled) inverse. Returns the
+// offset of the half holding the result.
+uint FFT(uint T, float Dir, uint Src) {
+  for (uint Ns = 1; Ns < N; Ns *= 4) {
+    const uint K = T % Ns;
+    const float Angle = Dir * 2.0 * PI * float(K) / float(Ns * 4);
+
+    float2 V[4];
+    [unroll] for (uint R = 0; R < 4; ++R) {
+      uint I = Src + T + R * THREADS;
+      V[R] = float2(Re[I], Im[I]);
+    }
+    [unroll] for (uint R = 1; R < 4; ++R) {
+      float S, C;
+      sincos(Angle * R, S, C);
+      V[R] = ComplexMul(V[R], float2(C, S));
+    }
+
+    // 4-point DFT. Multiplying by Dir * i rotates by -90 degrees going
+    // forward and +90 degrees going back.
+    float2 A0 = V[0] + V[2];
+    float2 A1 = V[0] - V[2];
+    float2 B0 = V[1] + V[3];
+    float2 D = V[1] - V[3];
+    float2 B1 = float2(-Dir * D.y, Dir * D.x);
+
+    const uint Dst = N - Src;
+    const uint Out = Dst + (T / Ns) * Ns * 4 + K;
+    Re[Out] = A0.x + B0.x;          Im[Out] = A0.y + B0.y;
+    Re[Out + Ns] = A1.x + B1.x;     Im[Out + Ns] = A1.y + B1.y;
+    Re[Out + 2 * Ns] = A0.x - B0.x; Im[Out + 2 * Ns] = A0.y - B0.y;
+    Re[Out + 3 * Ns] = A1.x - B1.x; Im[Out + 3 * Ns] = A1.y - B1.y;
+
+    GroupMemoryBarrierWithGroupSync();
+    Src = Dst;
+  }
+  return Src;
+}
+
+[numthreads(THREADS, 1, 1)]
+void main(uint3 GroupID : SV_GroupID, uint GIndex : SV_GroupIndex) {
+  const uint Row = GroupID.x;
+  const uint T = GIndex;
+
+  [unroll] for (uint R = 0; R < 4; ++R) {
+    uint I = T + R * THREADS;
+    float2 X = In[Row * N + I] + float2(Signal(Row, I), 0);
+    Re[I] = X.x;
+    Im[I] = X.y;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  uint Errs = 0;
+  uint Found = 0;
+
+  // Forward transform; write and check the spectrum.
+  const uint Freq = FFT(T, -1.0, 0);
+  [unroll] for (uint R = 0; R < 4; ++R) {
+    uint K = T + R * THREADS;
+    float2 X = float2(Re[Freq + K], Im[Freq + K]);
+    Spectrum[Row * N + K] = X;
+    float2 E = ExactBin(Row, K);
+    bool Close = length(X - E) <= 0.25;
+    if (!Close)
+      ++Errs;
+    else if (length(E) > 1.0)
+      ++Found;
+  }
+
+  // Inverse transform of the spectrum, in place in the other half; check
+  // that it reproduces the input. The check above only reads the spectrum's
+  // half, so no barrier is needed before overwriting the other one.
+  const uint Time = FFT(T, 1.0, Freq);
+  [unroll] for (uint R = 0; R < 4; ++R) {
+    uint I = T + R * THREADS;
+    float2 X = float2(Re[Time + I], Im[Time + I]) / N;
+    float2 Expected = In[Row * N + I] + float2(Signal(Row, I), 0);
+    if (abs(X.x - Expected.x) > 0.001 || abs(X.y - Expected.y) > 0.001)
+      ++Errs;
+  }
+
+  ErrorCount[T] = Errs;
+  PeakCount[T] = Found;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
+    if (T < Stride) {
+      ErrorCount[T] += ErrorCount[T + Stride];
+      PeakCount[T] += PeakCount[T + Stride];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (T == 0) {
+    Errors[Row] = ErrorCount[0];
+    Peaks[Row] = PeakCount[0];
+  }
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [1024, 1, 1]
+Buffers:
+  - Name: In
+    Format: Float32
+    Channels: 2
+    FillSize: 8388608 # 1024 rows x 1024 complex values x 8 bytes
+  - Name: Spectrum
+    Format: Float32
+    Channels: 2
+    FillSize: 8388608
+  - Name: Errors
+    Format: UInt32
+    FillSize: 4096 # 1024 rows
+  - Name: Peaks
+    Format: UInt32
+    FillSize: 4096
+  - Name: ExpectedErrors
+    Format: UInt32
+    FillSize: 4096
+    FillValue: 0
+  - Name: ExpectedPeaks
+    Format: UInt32
+    FillSize: 4096
+    FillValue: 8
+Results:
+  - Result: Errors
+    Rule: BufferExact
+    Actual: Errors
+    Expected: ExpectedErrors
+  - Result: Peaks
+    Rule: BufferExact
+    Actual: Peaks
+    Expected: ExpectedPeaks
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Spectrum
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Errors
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+    - Name: Peaks
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 3
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
