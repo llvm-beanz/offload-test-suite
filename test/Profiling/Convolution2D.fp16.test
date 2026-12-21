@@ -93,7 +93,7 @@ void main(uint3 GroupID : SV_GroupID, uint3 GTID : SV_GroupThreadID,
   uint H = 0;
   [unroll] for (uint J = 0; J < OUT_PER_THREAD / 4; ++J) {
     float4 V = clamp(float4(Acc[J * 4], Acc[J * 4 + 1], Acc[J * 4 + 2],
-                            Acc[J * 4 + 3]), 0.0, 2047.0) / 64.0;
+                            Acc[J * 4 + 3]), (float4)0, (float4)2047) / 64.0;
     uint Index = Pixel * PACKS + GTID.z * (OUT_PER_THREAD / 4) + J;
     Output[Index] = half4(V);
     uint4 Bits = f32tof16(V);
@@ -204,6 +204,11 @@ DescriptorSets:
 #--- end
 
 # REQUIRES: Half
+
+# Bug: TODO file an issue: Clang's SPIR-V backend crashes with "Cannot lower a
+# pointer cast without equal-width numeric types for Logical SPIR-V" on loops
+# that read groupshared memory at addresses stepping by a constant.
+# XFAIL: Clang && Vulkan
 
 # RUN: split-file %s %t
 # RUN: %dxc_target -enable-16bit-types -T cs_6_2 -Fo %t.o %t/source.hlsl

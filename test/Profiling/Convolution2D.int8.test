@@ -198,6 +198,11 @@ DescriptorSets:
 ...
 #--- end
 
+# Bug: TODO file an issue: Clang's SPIR-V backend crashes with "Cannot lower a
+# pointer cast without equal-width numeric types for Logical SPIR-V" on loops
+# that read groupshared memory at addresses stepping by a constant.
+# XFAIL: Clang && Vulkan
+
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_4 -Fo %t.o %t/source.hlsl
 # RUN: %offloader %t/pipeline.yaml %t.o

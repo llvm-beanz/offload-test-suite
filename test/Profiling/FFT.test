@@ -22,6 +22,7 @@
 
 #define N 1024
 #define THREADS (N / 4)
+#define STAGES 5 // 4^5 = N
 #define TONES 4
 #define PI 3.14159265358979
 
@@ -91,9 +92,16 @@ float2 ComplexMul(float2 A, float2 B) {
 // Radix-4 Stockham FFT over the half of Re/Im starting at Src. Dir is -1 for
 // the forward transform and +1 for the (unscaled) inverse. Returns the
 // offset of the half holding the result.
+//
+// Ns, the size of the sub-transforms already done, is 4^Stage. Indexing uses
+// shifts and masks by 2 * Stage rather than dividing by Ns: Clang turns
+// division by a loop-carried power of two into llvm.cttz, which its DXIL and
+// SPIR-V backends can't lower yet.
 uint FFT(uint T, float Dir, uint Src) {
-  for (uint Ns = 1; Ns < N; Ns *= 4) {
-    const uint K = T % Ns;
+  for (uint Stage = 0; Stage < STAGES; ++Stage) {
+    const uint Shift = 2 * Stage;
+    const uint Ns = 1u << Shift;
+    const uint K = T & (Ns - 1);
     const float Angle = Dir * 2.0 * PI * float(K) / float(Ns * 4);
 
     float2 V[4];
@@ -102,9 +110,9 @@ uint FFT(uint T, float Dir, uint Src) {
       V[R] = float2(Re[I], Im[I]);
     }
     [unroll] for (uint R = 1; R < 4; ++R) {
-      float S, C;
-      sincos(Angle * R, S, C);
-      V[R] = ComplexMul(V[R], float2(C, S));
+      // sin and cos rather than sincos, which Clang doesn't implement yet.
+      const float RAngle = Angle * float(R);
+      V[R] = ComplexMul(V[R], float2(cos(RAngle), sin(RAngle)));
     }
 
     // 4-point DFT. Multiplying by Dir * i rotates by -90 degrees going
@@ -116,7 +124,7 @@ uint FFT(uint T, float Dir, uint Src) {
     float2 B1 = float2(-Dir * D.y, Dir * D.x);
 
     const uint Dst = N - Src;
-    const uint Out = Dst + (T / Ns) * Ns * 4 + K;
+    const uint Out = Dst + ((T >> Shift) << (Shift + 2)) + K;
     Re[Out] = A0.x + B0.x;          Im[Out] = A0.y + B0.y;
     Re[Out + Ns] = A1.x + B1.x;     Im[Out + Ns] = A1.y + B1.y;
     Re[Out + 2 * Ns] = A0.x - B0.x; Im[Out + 2 * Ns] = A0.y - B0.y;
