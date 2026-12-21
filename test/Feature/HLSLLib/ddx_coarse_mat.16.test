@@ -1,0 +1,161 @@
+#--- vertex.hlsl
+float4 main(float2 Position : POSITION) : SV_Position {
+  return float4(Position, 0, 1);
+}
+
+//--- pixel.hlsl
+StructuredBuffer<half4> SlopeX : register(t0);
+StructuredBuffer<half4> SlopeY : register(t1);
+
+RWStructuredBuffer<half4> Out : register(u2);
+
+float4 main(float4 Position : SV_Position) : SV_Target {
+  // Each element is SlopeX * x + SlopeY * y, so its x derivative is its
+  // SlopeX value.
+  half X = (half)Position.x;
+  half Y = (half)Position.y;
+  half3x2 H32 = ddx_coarse(half3x2(SlopeX[0].xyz, SlopeX[1].xyz) * X +
+                           half3x2(SlopeY[0].xyz, SlopeY[1].xyz) * Y);
+  half2x4 H24 = ddx_coarse(half2x4(SlopeX[2], SlopeX[3]) * X +
+                           half2x4(SlopeY[2], SlopeY[3]) * Y);
+  half3x1 H31 = ddx_coarse(half3x1(SlopeX[4].xyz) * X +
+                           half3x1(SlopeY[4].xyz) * Y);
+  half4x4 H44 = ddx_coarse(half4x4(SlopeX[5], SlopeX[6], SlopeX[7], SlopeX[8]) * X +
+                           half4x4(SlopeY[5], SlopeY[6], SlopeY[7], SlopeY[8]) * Y);
+
+  Out[0] = half4(H32[0], H32[1]);
+  Out[1] = half4(H32[2], 0.0, 0.0);
+  Out[2] = H24[0];
+  Out[3] = H24[1];
+  Out[4] = half4(H31[0], H31[1], H31[2], 0.0);
+  Out[5] = H44[0];
+  Out[6] = H44[1];
+  Out[7] = H44[2];
+  Out[8] = H44[3];
+  return 0;
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: main
+  - Stage: Pixel
+    Entry: main
+Buffers:
+  # Covers the whole 2x2 render target, which is a single quad.
+  - Name: VertexData
+    Format: Float32
+    Stride: 8
+    Data: [-1, -1, 3, -1, -1, 3]
+  - Name: RenderTarget
+    Format: Float32
+    Channels: 4
+    FillSize: 64
+    OutputProps:
+      Height: 2
+      Width: 2
+      Depth: 1
+  - Name: SlopeX
+    Format: Float16
+    Stride: 8
+    Data: [ 0x3C00, 0xC000, 0x3800, 0x0000,
+            0x0000, 0x4200, 0xB400, 0x0000,
+            0x4000, 0xBC00, 0x4400, 0x3800,
+            0xB800, 0x4940, 0xC200, 0x3C00,
+            0x6BD0, 0xEBD0, 0x3A00, 0x0000,
+            0x3C00, 0x4000, 0x4200, 0x4400,
+            0xBC00, 0xC000, 0xC200, 0xC400,
+            0x3800, 0x3400, 0x0000, 0xB800,
+            0x4800, 0xC800, 0x4C00, 0x3000 ]
+    # 3x2: 1, -2, 0.5, _, 0, 3, -0.25, _
+    # 2x4: 2, -1, 4, 0.5, -0.5, 10.5, -3, 1
+    # 3x1: 4000, -4000, 0.75, _
+    # 4x4: 1, 2, 3, 4, -1, -2, -3, -4,
+    #      0.5, 0.25, 0, -0.5, 8, -8, 16, 0.125
+  - Name: SlopeY
+    Format: Float16
+    Stride: 8
+    Data: [ 0x4000, 0x0000, 0xBC00, 0x0000,
+            0x3800, 0xC400, 0x3C00, 0x0000,
+            0xBC00, 0x4200, 0x0000, 0x4000,
+            0x3400, 0xB800, 0x4600, 0xC000,
+            0xEBD0, 0x6BD0, 0x3E00, 0x0000,
+            0x4400, 0x4200, 0x4000, 0x3C00,
+            0x0000, 0xB800, 0x3800, 0x3C00,
+            0xC000, 0x4000, 0xBA00, 0x4900,
+            0x3C00, 0x0000, 0xBC00, 0x3800 ]
+    # 3x2: 2, 0, -1, _, 0.5, -4, 1, _
+    # 2x4: -1, 3, 0, 2, 0.25, -0.5, 6, -2
+    # 3x1: -4000, 4000, 1.5, _
+    # 4x4: 4, 3, 2, 1, 0, -0.5, 0.5, 1,
+    #      -2, 2, -0.75, 10, 1, 0, -1, 0.5
+  - Name: Out
+    Format: Float16
+    Stride: 8
+    FillSize: 72
+  - Name: ExpectedOut
+    Format: Float16
+    Stride: 8
+    Data: [ 0x3C00, 0xC000, 0x3800, 0x0000,
+            0x4200, 0xB400, 0x0000, 0x0000,
+            0x4000, 0xBC00, 0x4400, 0x3800,
+            0xB800, 0x4940, 0xC200, 0x3C00,
+            0x6BD0, 0xEBD0, 0x3A00, 0x0000,
+            0x3C00, 0x4000, 0x4200, 0x4400,
+            0xBC00, 0xC000, 0xC200, 0xC400,
+            0x3800, 0x3400, 0x0000, 0xB800,
+            0x4800, 0xC800, 0x4C00, 0x3000 ]
+    # 3x2: 1, -2, 0.5, 0, 3, -0.25, _, _
+    # 2x4: 2, -1, 4, 0.5, -0.5, 10.5, -3, 1
+    # 3x1: 4000, -4000, 0.75, _
+    # 4x4: 1, 2, 3, 4, -1, -2, -3, -4,
+    #      0.5, 0.25, 0, -0.5, 8, -8, 16, 0.125
+Bindings:
+  VertexBuffer: VertexData
+  VertexAttributes:
+    - Format: Float32
+      Channels: 2
+      Offset: 0
+      Name: POSITION
+  RenderTarget: RenderTarget
+DescriptorSets:
+  - Resources:
+    - Name: SlopeX
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: SlopeY
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+Results:
+  - Result: Test
+    Rule: BufferFloatULP
+    ULPT: 0
+    Actual: Out
+    Expected: ExpectedOut
+...
+#--- end
+
+# A constant-folded matrix is not applicable: derivatives are computed from
+# neighboring pixels at run time, so the compilers don't fold them.
+
+# REQUIRES: Half
+# RUN: split-file %s %t
+# RUN: %dxc_target -T vs_6_0 -Fo %t-vertex.o %t/vertex.hlsl
+# RUN: %dxc_target -enable-16bit-types -HV 2021 -T ps_6_2 -Fo %t-pixel.o %t/pixel.hlsl
+# RUN: %offloader %t/pipeline.yaml %t-vertex.o %t-pixel.o

@@ -1,0 +1,157 @@
+#--- vertex.hlsl
+float4 main(float2 Position : POSITION) : SV_Position {
+  return float4(Position, 0, 1);
+}
+
+//--- pixel.hlsl
+StructuredBuffer<float4> SlopeX : register(t0);
+StructuredBuffer<float4> SlopeY : register(t1);
+
+RWStructuredBuffer<float4> Out : register(u2);
+
+float4 main(float4 Position : SV_Position) : SV_Target {
+  // Each element is SlopeX * x * y + SlopeY * y, so its fine x derivative is
+  // SlopeX * y, which differs between the quad's two rows. Each row writes its
+  // own results. A coarse derivative that uses one row's result for the whole
+  // quad would make the test fail.
+  float X = Position.x;
+  float Y = Position.y;
+  float3x2 F32 = ddx_fine(float3x2(SlopeX[0].xyz, SlopeX[1].xyz) * X * Y +
+                          float3x2(SlopeY[0].xyz, SlopeY[1].xyz) * Y);
+  float2x4 F24 = ddx_fine(float2x4(SlopeX[2], SlopeX[3]) * X * Y +
+                          float2x4(SlopeY[2], SlopeY[3]) * Y);
+  float3x1 F31 = ddx_fine(float3x1(SlopeX[4].xyz) * X * Y +
+                          float3x1(SlopeY[4].xyz) * Y);
+  float4x4 F44 = ddx_fine(float4x4(SlopeX[5], SlopeX[6], SlopeX[7], SlopeX[8]) * X * Y +
+                          float4x4(SlopeY[5], SlopeY[6], SlopeY[7], SlopeY[8]) * Y);
+
+  uint Row = (uint)Position.y * 9;
+  Out[Row] = float4(F32[0], F32[1]);
+  Out[Row + 1] = float4(F32[2], 0.0, 0.0);
+  Out[Row + 2] = F24[0];
+  Out[Row + 3] = F24[1];
+  Out[Row + 4] = float4(F31[0], F31[1], F31[2], 0.0);
+  Out[Row + 5] = F44[0];
+  Out[Row + 6] = F44[1];
+  Out[Row + 7] = F44[2];
+  Out[Row + 8] = F44[3];
+  return 0;
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Vertex
+    Entry: main
+  - Stage: Pixel
+    Entry: main
+Buffers:
+  # Covers the whole 2x2 render target, which is a single quad.
+  - Name: VertexData
+    Format: Float32
+    Stride: 8
+    Data: [-1, -1, 3, -1, -1, 3]
+  - Name: RenderTarget
+    Format: Float32
+    Channels: 4
+    FillSize: 64
+    OutputProps:
+      Height: 2
+      Width: 2
+      Depth: 1
+  - Name: SlopeX
+    Format: Float32
+    Stride: 16
+    Data: [ 1, -2, 0.5, 0,
+            0, 3, -0.25, 0,
+            2, -1, 4, 0.5,
+            -0.5, 10.5, -3, 1,
+            4000, -4000, 0.75, 0,
+            1, 2, 3, 4,
+            -1, -2, -3, -4,
+            0.5, 0.25, 0, -0.5,
+            8, -8, 16, 0.125 ]
+  - Name: SlopeY
+    Format: Float32
+    Stride: 16
+    Data: [ 2, 0, -1, 0,
+            0.5, -4, 1, 0,
+            -1, 3, 0, 2,
+            0.25, -0.5, 6, -2,
+            -4000, 4000, 1.5, 0,
+            4, 3, 2, 1,
+            0, -0.5, 0.5, 1,
+            -2, 2, -0.75, 10,
+            1, 0, -1, 0.5 ]
+  - Name: Out
+    Format: Float32
+    Stride: 16
+    FillSize: 288
+  - Name: ExpectedOut
+    Format: Float32
+    Stride: 16
+    Data: [ 0.5, -1, 0.25, 0,
+            1.5, -0.125, 0, 0,
+            1, -0.5, 2, 0.25,
+            -0.25, 5.25, -1.5, 0.5,
+            2000, -2000, 0.375, 0,
+            0.5, 1, 1.5, 2,
+            -0.5, -1, -1.5, -2,
+            0.25, 0.125, 0, -0.25,
+            4, -4, 8, 0.0625,
+            1.5, -3, 0.75, 0,
+            4.5, -0.375, 0, 0,
+            3, -1.5, 6, 0.75,
+            -0.75, 15.75, -4.5, 1.5,
+            6000, -6000, 1.125, 0,
+            1.5, 3, 4.5, 6,
+            -1.5, -3, -4.5, -6,
+            0.75, 0.375, 0, -0.75,
+            12, -12, 24, 0.1875 ]
+Bindings:
+  VertexBuffer: VertexData
+  VertexAttributes:
+    - Format: Float32
+      Channels: 2
+      Offset: 0
+      Name: POSITION
+  RenderTarget: RenderTarget
+DescriptorSets:
+  - Resources:
+    - Name: SlopeX
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: SlopeY
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: Out
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 2
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+Results:
+  - Result: Test
+    Rule: BufferFloatULP
+    ULPT: 0
+    Actual: Out
+    Expected: ExpectedOut
+...
+#--- end
+
+# A constant-folded matrix is not applicable: derivatives are computed from
+# neighboring pixels at run time, so the compilers don't fold them.
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T vs_6_0 -Fo %t-vertex.o %t/vertex.hlsl
+# RUN: %dxc_target -HV 2021 -T ps_6_0 -Fo %t-pixel.o %t/pixel.hlsl
+# RUN: %offloader %t/pipeline.yaml %t-vertex.o %t-pixel.o
