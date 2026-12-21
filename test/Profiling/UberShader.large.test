@@ -1,0 +1,14 @@
+# Profiling workload: compile time of a large material uber-shader.
+#
+# The same generated shader as UberShader.test (see there and
+# Inputs/uber_shader.py), with 128 materials of 32 nodes: about 6,800 lines,
+# twice the source of UberShader.test. Compile time grows much faster than
+# that: with DXC 1.9.2609 on a two-core x86-64 machine, UberShader.test
+# compiles in about 7 seconds and this test in about 80, nearly all of it in
+# loop unrolling. 256 materials took over 7 minutes, past lit's time limit.
+
+# RUN: %python %S/Inputs/uber_shader.py --materials 128 --nodes 32 --seed 1 --out %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t/full.o %t/source.hlsl
+# RUN: %offloader %t/full.yaml %t/full.o
+# RUN: %dxc_target -T cs_6_0 -DLITE -Fo %t/lite.o %t/source.hlsl
+# RUN: %offloader %t/lite.yaml %t/lite.o

@@ -1,0 +1,22 @@
+# Profiling workload: compile time of a material uber-shader.
+#
+# Inputs/uber_shader.py generates a compute shader in the style of an engine's
+# visibility-buffer material pass: a switch over generated material functions
+# (each a graph of noise, blend, colour, UV-warp and detail-normal nodes from a
+# shared library), PBR lighting with a filtered shadow, and a tone-mapped colour
+# per pixel. This test uses 64 materials of 24 nodes, about 3,000 lines.
+#
+# The shader is compiled twice, as engines compile permutations: the full
+# shader, and -DLITE (1 light instead of 4, a 3x3 shadow filter instead of 5x5,
+# no clear coat). Both run on 32x32 pixels, covering every material.
+#
+# The generator also evaluates the same shader in Python and writes the
+# expected colours into each pipeline file. Results are compared within 0.01;
+# the shader avoids discontinuous functions so that float32 differences between
+# devices stay far below that.
+
+# RUN: %python %S/Inputs/uber_shader.py --materials 64 --nodes 24 --seed 1 --out %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t/full.o %t/source.hlsl
+# RUN: %offloader %t/full.yaml %t/full.o
+# RUN: %dxc_target -T cs_6_0 -DLITE -Fo %t/lite.o %t/source.hlsl
+# RUN: %offloader %t/lite.yaml %t/lite.o
