@@ -1,0 +1,186 @@
+#--- source.hlsl
+
+// Profiling workload: a deep-zoom Mandelbrot set in "double-single"
+// arithmetic.
+//
+// The view is 2e-10 wide, around -0.743643887 + 0.131825905i (in "seahorse
+// valley"), which is far past float32 precision: in plain float every pixel
+// gets the same value. Each number is instead an unevaluated sum of two
+// floats (about 48 bits of precision), using the error-free transforms
+// TwoSum and Dekker's split-based TwoProduct. Pixels take about 1,000 to
+// 4,096 iterations of roughly 60 float operations each.
+//
+// These transforms are only exact if the compiler keeps every operation as
+// written: fusing a multiply and add, or reassociating, breaks them. Every
+// operation is therefore marked precise. A compiler that ignores precise
+// shifts the results by hundreds of iterations.
+//
+// Each pixel writes its iteration count, and each 16x16 group writes its mean,
+// compared within 1 iteration against gen_expected.py's numpy float32
+// version of the same arithmetic.
+
+#define SIZE 128
+#define GROUP 16
+#define MAX_ITERATIONS 4096
+
+[[vk::binding(0)]] StructuredBuffer<float> In : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<uint> Iterations : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<float> GroupMean : register(u1);
+
+groupshared uint Partial[GROUP * GROUP];
+
+// The view's centre as float pairs (hi + lo), and the pixel spacing.
+static const float2 CenterX = float2(-0.74364388, -7.146709e-09);
+static const float2 CenterY = float2(0.131825909, -4.81318674e-09);
+static const float Step = 1.56250002e-12;
+
+float2 TwoSum(float A, float B) {
+  precise float S = A + B;
+  precise float V = S - A;
+  precise float E = (A - (S - V)) + (B - V);
+  return float2(S, E);
+}
+
+float2 QuickTwoSum(float A, float B) {
+  precise float S = A + B;
+  precise float E = B - (S - A);
+  return float2(S, E);
+}
+
+float2 Split(float A) {
+  precise float T = 4097.0 * A;
+  precise float Hi = T - (T - A);
+  precise float Lo = A - Hi;
+  return float2(Hi, Lo);
+}
+
+float2 TwoProd(float A, float B) {
+  precise float P = A * B;
+  const float2 SA = Split(A);
+  const float2 SB = Split(B);
+  precise float E = ((SA.x * SB.x - P) + SA.x * SB.y + SA.y * SB.x) + SA.y * SB.y;
+  return float2(P, E);
+}
+
+float2 Add(float2 A, float2 B) {
+  const float2 S = TwoSum(A.x, B.x);
+  precise float E = S.y + (A.y + B.y);
+  return QuickTwoSum(S.x, E);
+}
+
+float2 Mul(float2 A, float2 B) {
+  const float2 P = TwoProd(A.x, B.x);
+  precise float E = P.y + (A.x * B.y + A.y * B.x);
+  return QuickTwoSum(P.x, E);
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void main(uint3 DTID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID,
+          uint GIndex : SV_GroupIndex) {
+  const uint Pixel = DTID.y * SIZE + DTID.x;
+  precise float OffsetX = (float(int(DTID.x) - SIZE / 2) + 0.5) * Step + In[Pixel];
+  precise float OffsetY = (float(int(DTID.y) - SIZE / 2) + 0.5) * Step;
+  const float2 CX = Add(CenterX, float2(OffsetX, 0));
+  const float2 CY = Add(CenterY, float2(OffsetY, 0));
+
+  float2 X = 0, Y = 0;
+  uint Count = 0;
+  for (; Count < MAX_ITERATIONS; ++Count) {
+    const float2 X2 = Mul(X, X);
+    const float2 Y2 = Mul(Y, Y);
+    const float2 XY = Mul(X, Y);
+    precise float R2 = X2.x + Y2.x;
+    if (R2 > 4.0)
+      break;
+    X = Add(Add(X2, -Y2), CX);
+    Y = Add(XY * 2.0, CY);
+  }
+
+  Iterations[Pixel] = Count;
+  Partial[GIndex] = Count;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = GROUP * GROUP / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupMean[GroupID.y * (SIZE / GROUP) + GroupID.x] = float(Partial[0]) / (GROUP * GROUP);
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [8, 8, 1]
+Buffers:
+  - Name: In
+    Format: Float32
+    FillSize: 65536 # 128 x 128
+  - Name: Iterations
+    Format: UInt32
+    FillSize: 65536
+  - Name: GroupMean
+    Format: Float32
+    FillSize: 256 # 64 groups
+  - Name: ExpectedGroupMean
+    Format: Float32
+    Data: [
+      1126.65625, 1089.48438, 1118.10156, 1114.11719,
+      1105.84375, 1100.90234, 1205.16406, 1314.33984,
+      1172.91797, 1204.62109, 1102.49219, 1122.23047,
+      1148.52344, 1081.61328, 1110.64844, 1152.96094,
+      1085.01953, 1096.52734, 1150.85938, 1173.19922,
+      1177.29688, 1143.65625, 1107.17969, 1080.19531,
+      1116.21094, 1133.87109, 1174.66016, 1660.46094,
+      1445.03516, 1183.63281, 1144.44141, 1149.625,
+      1129.46875, 1143.30078, 1180.53125, 1453.98828,
+      1643.5, 1174.19141, 1131.53125, 1114.75,
+      1086.49609, 1098.22266, 1144.84375, 1181.67578,
+      1177.27734, 1141.39062, 1105.60547, 1084.44922,
+      1139.91797, 1123.97656, 1078.65234, 1149.58984,
+      1128.48828, 1110.80859, 1207.70703, 1141.95703,
+      1281.60938, 1221.40234, 1106.23047, 1094.49219,
+      1117.49609, 1094.41797, 1090.95312, 1142.67188
+    ]
+Results:
+  - Result: GroupMean
+    Rule: BufferFloatEpsilon
+    Epsilon: 1.0
+    Actual: GroupMean
+    Expected: ExpectedGroupMean
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Iterations
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupMean
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# Clang doesn't implement precise yet ("unknown type name 'precise'"), and
+# this test depends on it.
+# XFAIL: Clang
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

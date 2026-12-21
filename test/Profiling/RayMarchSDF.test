@@ -1,0 +1,260 @@
+#--- source.hlsl
+
+// Profiling workload: sphere tracing a signed-distance-field scene, the
+// technique behind many procedural demos and some engines' effects.
+//
+// The scene is a sphere smoothly blended with a rounded box, a torus, another
+// sphere and a ground plane. Each pixel of a 128x128 image marches its ray up
+// to 128 steps, estimates the normal from four more distance evaluations,
+// traces a 32-step soft shadow and takes five ambient-occlusion samples, with
+// fog and a sky gradient. Every step evaluates the whole scene, so the work
+// is long, data-dependent loops of float math and many small inlined
+// functions.
+//
+// Colours depend smoothly on the surface normal rather than on which object
+// was hit, so the only per-pixel discontinuity is hit versus miss at
+// silhouettes. Each 16x16 group writes its mean colour, compared within
+// 0.003 against gen_expected.py's float64 numpy version: tight enough to
+// catch small changes to the lighting, loose enough for one pixel in a group
+// to flip between hit and miss (about 0.0023).
+
+#define SIZE 128
+#define GROUP 16
+
+[[vk::binding(0)]] StructuredBuffer<float> In : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<float4> Image : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<float4> GroupMean : register(u1);
+
+groupshared float4 Partial[GROUP * GROUP];
+
+float SdSphere(float3 P, float R) { return length(P) - R; }
+
+float SdRoundBox(float3 P, float3 B, float R) {
+  const float3 Q = abs(P) - B;
+  return length(max(Q, (float3)0.0)) + min(max(Q.x, max(Q.y, Q.z)), 0.0) - R;
+}
+
+float SdTorus(float3 P, float2 T) {
+  const float2 Q = float2(length(P.xz) - T.x, P.y);
+  return length(Q) - T.y;
+}
+
+float SMin(float A, float B, float K) {
+  const float H = max(K - abs(A - B), 0.0) / K;
+  return min(A, B) - H * H * K * 0.25;
+}
+
+float Map(float3 P) {
+  float D = SMin(SdSphere(P, 1.0),
+                 SdRoundBox(P - float3(1.4, -0.3, 0.3), float3(0.5, 0.5, 0.5), 0.1), 0.4);
+  D = min(D, SdTorus(P - float3(-1.8, -0.4, 0.6), float2(0.7, 0.25)));
+  D = min(D, SdSphere(P - float3(0.4, -0.6, -1.4), 0.4));
+  return min(D, P.y + 1.0);
+}
+
+float3 Normal(float3 P) {
+  const float2 K = float2(1.0, -1.0);
+  const float E = 0.001;
+  return normalize(K.xyy * Map(P + K.xyy * E) + K.yyx * Map(P + K.yyx * E) +
+                   K.yxy * Map(P + K.yxy * E) + K.xxx * Map(P + K.xxx * E));
+}
+
+float SoftShadow(float3 P, float3 L) {
+  float Result = 1.0;
+  float T = 0.02;
+  for (uint I = 0; I < 32; ++I) {
+    const float H = Map(P + L * T);
+    Result = min(Result, 8.0 * H / T);
+    T += clamp(H, 0.02, 0.5);
+    if (Result < 0.001 || T > 10.0)
+      break;
+  }
+  return saturate(Result);
+}
+
+float AmbientOcclusion(float3 P, float3 N) {
+  float Occlusion = 0.0;
+  float Weight = 1.0;
+  [unroll] for (uint I = 1; I <= 5; ++I) {
+    const float H = 0.03 * float(I);
+    Occlusion += (H - Map(P + N * H)) * Weight;
+    Weight *= 0.6;
+  }
+  return saturate(1.0 - 2.0 * Occlusion);
+}
+
+float3 Sky(float3 Dir) {
+  return lerp(float3(0.7, 0.8, 1.0), float3(0.3, 0.5, 0.9), (float3)saturate(Dir.y * 2.0));
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void main(uint3 DTID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID,
+          uint GIndex : SV_GroupIndex) {
+  const float3 Origin = float3(0.0, 0.6, -4.5);
+  const float3 Forward = normalize(float3(0.0, -0.2, 0.0) - Origin);
+  const float3 Right = normalize(cross(float3(0, 1, 0), Forward));
+  const float3 Up = cross(Forward, Right);
+  const float2 UV = ((float2(DTID.xy) + 0.5) / SIZE * 2.0 - 1.0) * float2(1, -1);
+  const float3 Dir = normalize(Forward * 1.5 + Right * UV.x + Up * UV.y);
+
+  float T = In[DTID.y * SIZE + DTID.x];
+  bool Hit = false;
+  for (uint I = 0; I < 128; ++I) {
+    const float D = Map(Origin + Dir * T);
+    if (D < 0.001 * T + 0.0001) {
+      Hit = true;
+      break;
+    }
+    T += D;
+    if (T > 20.0)
+      break;
+  }
+
+  float3 Color = Sky(Dir);
+  if (Hit) {
+    const float3 P = Origin + Dir * T;
+    const float3 N = Normal(P);
+    const float3 L = normalize(float3(0.6, 0.8, -0.4));
+    const float3 Albedo = 0.5 + 0.5 * N;
+    const float Diffuse = saturate(dot(N, L)) * SoftShadow(P + N * 0.002, L);
+    const float Ambient = 0.3 * (0.5 + 0.5 * N.y) * AmbientOcclusion(P, N);
+    const float3 Lit = Albedo * (Diffuse * float3(1.0, 0.9, 0.8) + Ambient * float3(0.4, 0.5, 0.7));
+    Color = lerp(Lit, Color, (float3)(1.0 - exp(-0.002 * T * T)));
+  }
+  const float4 Out = float4(sqrt(saturate(Color)), Hit ? min(T / 20.0, 1.0) : 1.0);
+  Image[DTID.y * SIZE + DTID.x] = Out;
+
+  Partial[GIndex] = Out;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = GROUP * GROUP / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupMean[GroupID.y * (SIZE / GROUP) + GroupID.x] = Partial[0] / (GROUP * GROUP);
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [8, 8, 1]
+Buffers:
+  - Name: In
+    Format: Float32
+    FillSize: 65536 # 128 x 128
+  - Name: Image
+    Format: Float32
+    Channels: 4
+    FillSize: 262144
+  - Name: GroupMean
+    Format: Float32
+    Channels: 4
+    FillSize: 1024 # 64 groups
+  - Name: ExpectedGroupMean
+    Format: Float32
+    Channels: 4
+    Data: [
+      0.673686564, 0.784543991, 0.968783498, 1,
+      0.663893223, 0.778265834, 0.967095673, 1,
+      0.656331122, 0.773446739, 0.965807259, 1,
+      0.652172565, 0.770807385, 0.965104222, 1,
+      0.652172565, 0.770807385, 0.965104222, 1,
+      0.656331122, 0.773446739, 0.965807259, 1,
+      0.663893223, 0.778265834, 0.967095673, 1,
+      0.673686564, 0.784543991, 0.968783498, 1,
+      0.739738703, 0.827964008, 0.980757236, 1,
+      0.733564734, 0.823842883, 0.979602277, 1,
+      0.728747427, 0.820637405, 0.978707016, 1,
+      0.726078808, 0.818865478, 0.978213251, 1,
+      0.726078808, 0.818865478, 0.978213251, 1,
+      0.728747427, 0.820637405, 0.978707016, 1,
+      0.733564734, 0.823842883, 0.979602277, 1,
+      0.739738703, 0.827964008, 0.980757236, 1,
+      0.8072595, 0.873985887, 0.993979156, 1,
+      0.805322945, 0.872652888, 0.993591666, 1,
+      0.794695258, 0.865434706, 0.983380675, 0.98766762,
+      0.64774543, 0.807769179, 0.69158417, 0.592494011,
+      0.794699848, 0.88092196, 0.723514676, 0.592492104,
+      0.806065798, 0.871835291, 0.985284626, 0.984617293,
+      0.805322945, 0.872652888, 0.993591666, 1,
+      0.8072595, 0.873985887, 0.993979156, 1,
+      0.773441494, 0.89487648, 0.881454229, 0.845439136,
+      0.792960882, 0.900194168, 0.836196661, 0.758517027,
+      0.554050446, 0.672037661, 0.623758793, 0.575893462,
+      0.403109789, 0.518747628, 0.220747918, 0.182916522,
+      0.709047139, 0.679307818, 0.259054661, 0.182919696,
+      0.761363924, 0.711622, 0.462975025, 0.347960532,
+      0.665614307, 0.719770968, 0.575600028, 0.542311847,
+      0.778989136, 0.897867441, 0.887090445, 0.854284525,
+      0.529870331, 0.711295009, 0.555154383, 0.347368568,
+      0.447582453, 0.534558296, 0.346336514, 0.253531843,
+      0.314914018, 0.375058591, 0.320870459, 0.250241041,
+      0.221186176, 0.241035178, 0.197779253, 0.195125863,
+      0.498111963, 0.547808528, 0.300407678, 0.170909449,
+      0.592235446, 0.525738001, 0.278491944, 0.210132703,
+      0.538080871, 0.587493241, 0.342888027, 0.265913635,
+      0.678485215, 0.903606474, 0.682935655, 0.372939616,
+      0.660830379, 0.898613691, 0.649798214, 0.227425948,
+      0.642118871, 0.875323713, 0.634157777, 0.21355857,
+      0.569124639, 0.781107724, 0.578636944, 0.203790575,
+      0.385688245, 0.540985405, 0.435971588, 0.1981325,
+      0.292046577, 0.362236679, 0.209078029, 0.156431153,
+      0.646389008, 0.747403443, 0.492821276, 0.183654338,
+      0.642224431, 0.874946952, 0.63362962, 0.213561922,
+      0.665121973, 0.904292822, 0.653131366, 0.227425948,
+      0.661430478, 0.904479444, 0.644738853, 0.169051945,
+      0.660928488, 0.904504716, 0.643592238, 0.159510255,
+      0.660592794, 0.904521585, 0.642824769, 0.152818859,
+      0.656786919, 0.899816096, 0.639619112, 0.149367407,
+      0.626440644, 0.859789908, 0.61502552, 0.149366409,
+      0.660253942, 0.903901398, 0.642214, 0.15281862,
+      0.660928488, 0.904504716, 0.643592238, 0.159510255,
+      0.661430478, 0.904479444, 0.644738853, 0.169051945,
+      0.659929991, 0.904554904, 0.641308069, 0.138785511,
+      0.659623206, 0.904570341, 0.640605211, 0.131752342,
+      0.659417748, 0.904580653, 0.640134215, 0.126832634,
+      0.659314752, 0.904585838, 0.639898062, 0.124296539,
+      0.659314752, 0.904585838, 0.639898062, 0.124296539,
+      0.659417748, 0.904580653, 0.640134215, 0.126832634,
+      0.659623206, 0.904570341, 0.640605211, 0.131752342,
+      0.659929991, 0.904554904, 0.641308069, 0.138785511
+    ]
+Results:
+  - Result: GroupMean
+    Rule: BufferFloatEpsilon
+    Epsilon: 0.003
+    Actual: GroupMean
+    Expected: ExpectedGroupMean
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Image
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupMean
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

@@ -1,0 +1,200 @@
+#--- source.hlsl
+
+// Profiling workload: real-time BC1 (DXT1) texture compression, as engines
+// do for textures generated at runtime.
+//
+// Each thread compresses one 4x4 block of a 1024x1024 RGB image (65,536
+// blocks): the colour bounding box, inset by 1/16 of its size, gives two
+// RGB565 endpoints, and each pixel picks the nearest of the four palette
+// colours by squared distance (ties go to the lower index). Everything is
+// integer math, so the compressed blocks are exact on every device.
+//
+// The image is generated from Hash() (gradients and noise over 32x32-pixel
+// regions of random colour) plus a zero-filled buffer. The blocks are
+// written out, and each group writes a checksum of its 16x16 blocks.
+// gen_expected.py computes them with a numpy port of the encoder; it also
+// checks the format by decoding the result with an independent BC1 decoder.
+
+#define SIZE 1024
+#define BLOCKS (SIZE / 4)
+#define GROUP 16
+
+[[vk::binding(0)]] StructuredBuffer<uint> Image : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<uint2> Blocks : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<uint> GroupHash : register(u1);
+
+groupshared uint Partial[GROUP * GROUP];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+// The source image: random colour per 32x32 region, plus gradients and noise.
+int3 SourcePixel(uint X, uint Y) {
+  const uint Region = Hash((Y >> 5) * (SIZE / 32) + (X >> 5));
+  const int3 Base = int3(Region & 0xFF, (Region >> 8) & 0xFF, (Region >> 16) & 0xFF) >> 1;
+  const int3 Gradient = int3((X & 31) * 4, (Y & 31) * 4, ((X + Y) & 63) * 2);
+  const int Noise = int(Hash(Y * SIZE + X) & 15);
+  const uint Packed = Image[Y * SIZE + X];
+  const int3 Stored = int3(Packed & 0xFF, (Packed >> 8) & 0xFF, (Packed >> 16) & 0xFF);
+  return min(Base + Gradient + Noise + Stored, (int3)255);
+}
+
+uint To565(int3 C) {
+  return (uint(C.r >> 3) << 11) | (uint(C.g >> 2) << 5) | uint(C.b >> 3);
+}
+
+int3 From565(uint C) {
+  const int R = int(C >> 11), G = int((C >> 5) & 63), B = int(C & 31);
+  return int3((R << 3) | (R >> 2), (G << 2) | (G >> 4), (B << 3) | (B >> 2));
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void main(uint3 DTID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID,
+          uint GIndex : SV_GroupIndex) {
+  int3 Pixels[16];
+  int3 Lo = 255, Hi = 0;
+  [unroll] for (uint I = 0; I < 16; ++I) {
+    Pixels[I] = SourcePixel(DTID.x * 4 + (I & 3), DTID.y * 4 + (I >> 2));
+    Lo = min(Lo, Pixels[I]);
+    Hi = max(Hi, Pixels[I]);
+  }
+  const int3 Inset = (Hi - Lo) >> 4;
+  uint C0 = To565(Hi - Inset);
+  uint C1 = To565(Lo + Inset);
+  if (C0 < C1) {
+    uint T = C0;
+    C0 = C1;
+    C1 = T;
+  }
+
+  uint Indices = 0;
+  if (C0 != C1) {
+    int3 Palette[4];
+    Palette[0] = From565(C0);
+    Palette[1] = From565(C1);
+    Palette[2] = (2 * Palette[0] + Palette[1]) / 3;
+    Palette[3] = (Palette[0] + 2 * Palette[1]) / 3;
+    [unroll] for (uint P = 0; P < 16; ++P) {
+      uint Best = 0;
+      int BestErr = 0x7FFFFFFF;
+      [unroll] for (uint K = 0; K < 4; ++K) {
+        const int3 D = Pixels[P] - Palette[K];
+        const int Err = dot(D, D);
+        if (Err < BestErr) {
+          BestErr = Err;
+          Best = K;
+        }
+      }
+      Indices |= Best << (2 * P);
+    }
+  }
+
+  const uint Block = DTID.y * BLOCKS + DTID.x;
+  const uint2 Out = uint2(C0 | (C1 << 16), Indices);
+  Blocks[Block] = Out;
+
+  Partial[GIndex] = Out.x * Hash(2 * Block) + Out.y * Hash(2 * Block + 1);
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = GROUP * GROUP / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupHash[GroupID.y * (BLOCKS / GROUP) + GroupID.x] = Partial[0];
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [16, 16, 1]
+Buffers:
+  - Name: Image
+    Format: UInt32
+    FillSize: 4194304 # 1024 x 1024 RGBA8
+  - Name: Blocks
+    Format: UInt32
+    Channels: 2
+    FillSize: 524288 # 256 x 256 blocks x 8 bytes
+  - Name: GroupHash
+    Format: UInt32
+    FillSize: 1024 # 256 groups
+  - Name: ExpectedGroupHash
+    Format: UInt32
+    Data: [
+      2821638363, 1112619535, 1129265608, 926920792, 4226078382, 1126296695, 2873325395, 554134965,
+      495902049, 327726255, 1304308985, 1919896950, 1557791650, 543255360, 1261656452, 3303203743,
+      335723924, 1003918965, 3254386240, 3054534620, 3057908515, 1576036830, 3275451053, 484649515,
+      428673820, 1842040282, 2018290958, 1066744376, 3544272524, 666896972, 479847393, 3678154643,
+      4220630700, 626812004, 426456036, 799584726, 3988755861, 3580047526, 2354313841, 316503235,
+      335940239, 3016343258, 628743190, 3356947024, 2643857556, 3194445140, 4234710853, 2779225052,
+      959055322, 2684270814, 3625220717, 51170711, 1594610966, 3289158177, 3405669363, 268490331,
+      3107782053, 504973184, 3116205343, 313471111, 3337244889, 1116265662, 2829690475, 1607019140,
+      1203896243, 383149957, 3941096542, 3820315213, 3238957707, 3905271516, 1414147999, 2264577090,
+      4276819066, 690050625, 898003428, 1697664279, 3877677734, 1980611830, 3433505472, 708999692,
+      323155014, 3488477851, 1285473368, 3809442124, 1326730379, 1573504089, 380263511, 3630080750,
+      1649498627, 73876641, 3482663790, 1100421694, 3698967952, 3870900834, 3097096604, 4181507585,
+      1135960224, 2177948287, 1314212848, 2632885037, 3387188192, 3740103672, 2253611344, 340673447,
+      3389582358, 663371690, 767143159, 1890694175, 1321199995, 803688596, 2553338119, 1415972298,
+      753755006, 1061027864, 2058728090, 3384252041, 1986226516, 2744849861, 3096176851, 2191794579,
+      1313019765, 1841983768, 944582134, 1269544462, 1653467720, 2060092285, 3949262168, 4085083840,
+      2660573871, 176630495, 4258194707, 3335473104, 4130904327, 2198380222, 2930739226, 214077513,
+      450033368, 1869484793, 340808765, 1387928093, 1919703064, 3447423680, 19063728, 2445219768,
+      3758125491, 2494543677, 3186531990, 2329218604, 1821206797, 2100573642, 1808488449, 4110388429,
+      1304639616, 4249457256, 1375594998, 1731022774, 1001718877, 2548405727, 2409477307, 2167693386,
+      2812842454, 2088160056, 787134135, 3839106577, 2616635012, 4092119889, 3457654337, 1690391082,
+      2037791402, 1297820167, 1884126420, 4055627692, 3096154919, 2867033039, 3016991835, 1912304144,
+      3980757649, 1584150173, 2119266530, 3407611073, 1448222519, 4025732519, 4254940869, 2987213270,
+      1889512172, 1741589464, 2665558380, 81766336, 1032750763, 3586843368, 3105118646, 1659453972,
+      2654487928, 3118858035, 523634407, 3358456033, 2000747846, 3774881948, 773500404, 3885467527,
+      3988790826, 1979454986, 1536187055, 4251107928, 4222596249, 3679034933, 706169768, 2862568442,
+      2448890501, 1570398871, 1456008668, 2320300835, 3420968990, 4271992870, 1801241977, 711278052,
+      2154540875, 2141924888, 2262013492, 3116878371, 1403223965, 1723310767, 1685565676, 2121859081,
+      2974945902, 240332737, 2509060315, 890231236, 3383053517, 3491308208, 3960218031, 933948637,
+      6051768, 2712629166, 3121665889, 3196078480, 2616756527, 2984590128, 1930281187, 1838998390,
+      3505745874, 1267261245, 2228593574, 3033299462, 281645537, 4273656648, 1310087481, 3846302104,
+      110487901, 3146894283, 1686804586, 760773561, 359238536, 2105309143, 2344156838, 2775540344
+    ]
+Results:
+  - Result: GroupHash
+    Rule: BufferExact
+    Actual: GroupHash
+    Expected: ExpectedGroupHash
+DescriptorSets:
+  - Resources:
+    - Name: Image
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Blocks
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupHash
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

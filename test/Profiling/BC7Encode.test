@@ -1,0 +1,371 @@
+#--- source.hlsl
+
+// Profiling workload: BC7 texture compression with a two-mode search, in
+// the style of GPU BC7 encoders.
+//
+// Each thread compresses one 4x4 block of a 256x256 RGBA image (4,096
+// blocks) and keeps whichever of two BC7 modes has the lower error:
+//   - mode 6: one RGBA subset, 7-bit endpoints and a p-bit each, 4-bit
+//     indices; all four p-bit choices are tried;
+//   - mode 1: two RGB subsets, 6-bit endpoints and a shared p-bit per
+//     subset, 3-bit indices; all 64 partitions are tried, with both p-bit
+//     choices per subset.
+// Endpoints come from each subset's colour bounding box, using the diagonal
+// that matches the sign of the colours' covariance; each pixel then picks the
+// palette entry with the lowest squared error. The anchor-index rules are
+// applied and the block is bit-packed as the BC7 format specifies. Errors are
+// integers and ties go to the first candidate, so the result is exact on
+// every device. The partition and anchor tables are the format's own.
+//
+// The image is BC1Encode.test's generated image, with alpha varying in half
+// of its 32x32 regions (mode 1 has no alpha, so it loses there). The blocks
+// are written out, and each group writes a checksum of its 8x8 blocks.
+// gen_expected.py computes them with a numpy port of the encoder, and checks
+// the bit packing by decoding the result with an independent BC7 decoder,
+// which must reproduce the encoder's own palette colours exactly.
+
+#define SIZE 256
+#define BLOCKS (SIZE / 4)
+#define GROUP 8
+
+[[vk::binding(0)]] StructuredBuffer<uint> Image : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<uint4> Blocks : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<uint> GroupHash : register(u1);
+
+groupshared uint Partial[GROUP * GROUP];
+
+// Two-subset partitions: bit i is pixel i's subset.
+static const uint PartitionMask[64] = {
+  0xcccc, 0x8888, 0xeeee, 0xecc8, 0xc880, 0xfeec, 0xfec8, 0xec80,
+  0xc800, 0xffec, 0xfe80, 0xe800, 0xffe8, 0xff00, 0xfff0, 0xf000,
+  0xf710, 0x008e, 0x7100, 0x08ce, 0x008c, 0x7310, 0x3100, 0x8cce,
+  0x088c, 0x3110, 0x6666, 0x366c, 0x17e8, 0x0ff0, 0x718e, 0x399c,
+  0xaaaa, 0xf0f0, 0x5a5a, 0x33cc, 0x3c3c, 0x55aa, 0x9696, 0xa55a,
+  0x73ce, 0x13c8, 0x324c, 0x3bdc, 0x6996, 0xc33c, 0x9966, 0x0660,
+  0x0272, 0x04e4, 0x4e40, 0x2720, 0xc936, 0x936c, 0x39c6, 0x639c,
+  0x9336, 0x9cc6, 0x817e, 0xe718, 0xccf0, 0x0fcc, 0x7744, 0xee22
+};
+
+// Anchor pixel of subset 1 for each partition (subset 0's is pixel 0).
+static const uint Anchor[64] = {
+  15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+  15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
+  15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6,
+  6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15
+};
+
+static const int Weights3[8] = { 0, 9, 18, 27, 37, 46, 55, 64 };
+static const int Weights4[16] = { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+int4 SourcePixel(uint X, uint Y) {
+  const uint Region = Hash((Y >> 5) * (SIZE / 32) + (X >> 5));
+  const int3 Base = int3(Region & 0xFF, (Region >> 8) & 0xFF, (Region >> 16) & 0xFF) >> 1;
+  const int3 Gradient = int3((X & 31) * 4, (Y & 31) * 4, ((X + Y) & 63) * 2);
+  const int Noise = int(Hash(Y * SIZE + X) & 15);
+  const int Alpha = (Region & 0x1000000u) ? 255 : 80 + int((X + 2 * Y) & 31) * 5 + Noise;
+  const uint Packed = Image[Y * SIZE + X];
+  const int4 Stored = int4(Packed & 0xFF, (Packed >> 8) & 0xFF, (Packed >> 16) & 0xFF, Packed >> 24);
+  return min(int4(Base + Gradient + Noise, Alpha) + Stored, (int4)255);
+}
+
+int Interpolate(int E0, int E1, int W) { return ((64 - W) * E0 + W * E1 + 32) >> 6; }
+
+// Bounding-box endpoints of the pixels in subset Want (by Mask), with green,
+// blue and alpha flipped where they correlate negatively with red.
+void SubsetEndpoints(int4 Pixels[16], uint Mask, uint Want, out int4 E0, out int4 E1) {
+  int4 Lo = 255, Hi = 0, Sum = 0, SumR = 0;
+  int N = 0;
+  [unroll] for (uint I = 0; I < 16; ++I) {
+    if (((Mask >> I) & 1) == Want) {
+      const int4 P = Pixels[I];
+      Lo = min(Lo, P);
+      Hi = max(Hi, P);
+      Sum += P;
+      SumR += P.r * P;
+      ++N;
+    }
+  }
+  E0 = Lo;
+  E1 = Hi;
+  [unroll] for (uint C = 1; C < 4; ++C) {
+    if (N * SumR[C] - Sum.r * Sum[C] < 0) {
+      E0[C] = Hi[C];
+      E1[C] = Lo[C];
+    }
+  }
+}
+
+// Mode 1, one subset: 6-bit endpoints with p-bit P. Returns the squared
+// error and the chosen 3-bit indices (for this subset's pixels only).
+int EncodeMode1Subset(int4 Pixels[16], uint Mask, uint Want, int4 E0, int4 E1, uint P,
+                      out int3 Q0, out int3 Q1, inout uint Indices[16]) {
+  Q0 = clamp(((E0.rgb >> 1) - int(P) + 1) >> 1, (int3)0, (int3)63);
+  Q1 = clamp(((E1.rgb >> 1) - int(P) + 1) >> 1, (int3)0, (int3)63);
+  const int3 V0 = (Q0 << 1) | int(P), V1 = (Q1 << 1) | int(P);
+  const int3 D0 = (V0 << 1) | (V0 >> 6), D1 = (V1 << 1) | (V1 >> 6);
+  int Err = 0;
+  [unroll] for (uint I = 0; I < 16; ++I) {
+    if (((Mask >> I) & 1) == Want) {
+      int Best = 0x7FFFFFFF;
+      uint BestK = 0;
+      [unroll] for (uint K = 0; K < 8; ++K) {
+        const int W = Weights3[K];
+        const int3 C = int3(Interpolate(D0.r, D1.r, W), Interpolate(D0.g, D1.g, W),
+                            Interpolate(D0.b, D1.b, W));
+        const int3 D = Pixels[I].rgb - C;
+        const int E = dot(D, D);
+        if (E < Best) {
+          Best = E;
+          BestK = K;
+        }
+      }
+      Err += Best;
+      Indices[I] = BestK;
+    }
+  }
+  return Err;
+}
+
+// Words has a spare fifth word so the second write never needs a bounds check.
+void PutBits(inout uint Words[5], inout uint Pos, uint Value, uint Count) {
+  const uint W = Pos >> 5, B = Pos & 31;
+  Words[W] |= Value << B;
+  if (B + Count > 32)
+    Words[W + 1] |= Value >> (32 - B);
+  Pos += Count;
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void main(uint3 DTID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID,
+          uint GIndex : SV_GroupIndex) {
+  int4 Pixels[16];
+  int AlphaErr = 0; // mode 1 decodes alpha as 255
+  [unroll] for (uint I = 0; I < 16; ++I) {
+    Pixels[I] = SourcePixel(DTID.x * 4 + (I & 3), DTID.y * 4 + (I >> 2));
+    AlphaErr += (255 - Pixels[I].a) * (255 - Pixels[I].a);
+  }
+
+  // Mode 6: one subset with alpha, every p-bit combination.
+  int4 E0, E1;
+  SubsetEndpoints(Pixels, 0, 0, E0, E1);
+  int Err6 = 0x7FFFFFFF;
+  int4 Best6Q0 = 0, Best6Q1 = 0;
+  uint Best6P = 0;
+  uint Idx6[16];
+  [unroll] for (uint PP = 0; PP < 4; ++PP) {
+    const int P0 = int(PP >> 1), P1 = int(PP & 1);
+    const int4 Q0 = clamp((E0 - P0 + 1) >> 1, (int4)0, (int4)127);
+    const int4 Q1 = clamp((E1 - P1 + 1) >> 1, (int4)0, (int4)127);
+    const int4 D0 = (Q0 << 1) | P0, D1 = (Q1 << 1) | P1;
+    int Err = 0;
+    uint Idx[16];
+    [unroll] for (uint J = 0; J < 16; ++J) {
+      int Best = 0x7FFFFFFF;
+      uint BestK = 0;
+      [unroll] for (uint K = 0; K < 16; ++K) {
+        const int W = Weights4[K];
+        const int4 C = int4(Interpolate(D0.r, D1.r, W), Interpolate(D0.g, D1.g, W),
+                            Interpolate(D0.b, D1.b, W), Interpolate(D0.a, D1.a, W));
+        const int4 D = Pixels[J] - C;
+        const int E = dot(D, D);
+        if (E < Best) {
+          Best = E;
+          BestK = K;
+        }
+      }
+      Err += Best;
+      Idx[J] = BestK;
+    }
+    if (Err < Err6) {
+      Err6 = Err;
+      Best6Q0 = Q0;
+      Best6Q1 = Q1;
+      Best6P = PP;
+      [unroll] for (uint J2 = 0; J2 < 16; ++J2)
+        Idx6[J2] = Idx[J2];
+    }
+  }
+
+  // Mode 1: search all 64 partitions, both p-bits per subset.
+  int Err1 = 0x7FFFFFFF;
+  uint BestPartition = 0;
+  for (uint S = 0; S < 64; ++S) {
+    const uint Mask = PartitionMask[S];
+    int Err = 0;
+    [unroll] for (uint Sub = 0; Sub < 2; ++Sub) {
+      int4 A0, A1;
+      int3 Q0, Q1;
+      uint Scratch[16];
+      SubsetEndpoints(Pixels, Mask, Sub, A0, A1);
+      const int ErrP0 = EncodeMode1Subset(Pixels, Mask, Sub, A0, A1, 0, Q0, Q1, Scratch);
+      const int ErrP1 = EncodeMode1Subset(Pixels, Mask, Sub, A0, A1, 1, Q0, Q1, Scratch);
+      Err += min(ErrP0, ErrP1);
+    }
+    if (Err < Err1) {
+      Err1 = Err;
+      BestPartition = S;
+    }
+  }
+
+  uint Words[5] = { 0, 0, 0, 0, 0 };
+  uint Pos = 0;
+  if (Err1 + AlphaErr < Err6) {
+    // Re-encode the chosen partition, keeping its endpoints and indices.
+    const uint Mask = PartitionMask[BestPartition];
+    int3 Q[4];
+    uint P[2];
+    uint Idx[16];
+    [unroll] for (uint Sub = 0; Sub < 2; ++Sub) {
+      int4 A0, A1;
+      int3 Q0a, Q1a, Q0b, Q1b;
+      uint IdxA[16], IdxB[16];
+      SubsetEndpoints(Pixels, Mask, Sub, A0, A1);
+      const int ErrP0 = EncodeMode1Subset(Pixels, Mask, Sub, A0, A1, 0, Q0a, Q1a, IdxA);
+      const int ErrP1 = EncodeMode1Subset(Pixels, Mask, Sub, A0, A1, 1, Q0b, Q1b, IdxB);
+      const bool UseP1 = ErrP1 < ErrP0;
+      P[Sub] = UseP1 ? 1 : 0;
+      Q[Sub * 2] = UseP1 ? Q0b : Q0a;
+      Q[Sub * 2 + 1] = UseP1 ? Q1b : Q1a;
+      [unroll] for (uint J = 0; J < 16; ++J)
+        if (((Mask >> J) & 1) == Sub)
+          Idx[J] = UseP1 ? IdxB[J] : IdxA[J];
+    }
+    // Each subset's anchor index must have its top bit clear.
+    uint Anchors[2] = { 0, Anchor[BestPartition] };
+    [unroll] for (uint Sub2 = 0; Sub2 < 2; ++Sub2) {
+      if (Idx[Anchors[Sub2]] >= 4) {
+        const int3 T = Q[Sub2 * 2];
+        Q[Sub2 * 2] = Q[Sub2 * 2 + 1];
+        Q[Sub2 * 2 + 1] = T;
+        [unroll] for (uint J = 0; J < 16; ++J)
+          if (((Mask >> J) & 1) == Sub2)
+            Idx[J] = 7 - Idx[J];
+      }
+    }
+    PutBits(Words, Pos, 2, 2); // mode 1
+    PutBits(Words, Pos, BestPartition, 6);
+    [unroll] for (uint C = 0; C < 3; ++C)
+      [unroll] for (uint E = 0; E < 4; ++E)
+        PutBits(Words, Pos, uint(Q[E][C]), 6);
+    PutBits(Words, Pos, P[0], 1);
+    PutBits(Words, Pos, P[1], 1);
+    [unroll] for (uint J2 = 0; J2 < 16; ++J2)
+      PutBits(Words, Pos, Idx[J2], (J2 == 0 || J2 == Anchors[1]) ? 2 : 3);
+  } else {
+    uint P0 = Best6P >> 1, P1 = Best6P & 1;
+    if (Idx6[0] >= 8) {
+      const int4 T = Best6Q0;
+      Best6Q0 = Best6Q1;
+      Best6Q1 = T;
+      const uint TP = P0;
+      P0 = P1;
+      P1 = TP;
+      [unroll] for (uint J = 0; J < 16; ++J)
+        Idx6[J] = 15 - Idx6[J];
+    }
+    PutBits(Words, Pos, 64, 7); // mode 6
+    [unroll] for (uint C = 0; C < 4; ++C) {
+      PutBits(Words, Pos, uint(Best6Q0[C]), 7);
+      PutBits(Words, Pos, uint(Best6Q1[C]), 7);
+    }
+    PutBits(Words, Pos, P0, 1);
+    PutBits(Words, Pos, P1, 1);
+    [unroll] for (uint J2 = 0; J2 < 16; ++J2)
+      PutBits(Words, Pos, Idx6[J2], J2 == 0 ? 3 : 4);
+  }
+
+  const uint Block = DTID.y * BLOCKS + DTID.x;
+  Blocks[Block] = uint4(Words[0], Words[1], Words[2], Words[3]);
+  uint H = 0;
+  [unroll] for (uint W = 0; W < 4; ++W)
+    H += Words[W] * Hash(Block * 4 + W);
+  Partial[GIndex] = H;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = GROUP * GROUP / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupHash[GroupID.y * (BLOCKS / GROUP) + GroupID.x] = Partial[0];
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [8, 8, 1]
+Buffers:
+  - Name: Image
+    Format: UInt32
+    FillSize: 262144 # 256 x 256 RGBA8
+  - Name: Blocks
+    Format: UInt32
+    Channels: 4
+    FillSize: 65536 # 64 x 64 blocks x 16 bytes
+  - Name: GroupHash
+    Format: UInt32
+    FillSize: 256 # 64 groups
+  - Name: ExpectedGroupHash
+    Format: UInt32
+    Data: [
+      1047822134, 2262142496, 3882551041, 1646806051, 1519134182, 1035404674, 2865544974, 3493879003,
+      1644988502, 978795148, 2378811123, 3226683169, 2822808664, 1728872894, 3569337643, 2365080680,
+      1542635313, 2408187605, 1241665307, 885222012, 166340946, 2589352747, 1501303048, 2084720557,
+      553553769, 2146651520, 2632704076, 1960310788, 201122846, 1885159937, 1852443516, 1744477791,
+      1613987976, 3436305770, 3317562285, 4140485391, 970518331, 3853681342, 3838488625, 2054551462,
+      3443536141, 3296771662, 3578429941, 1066989569, 3843323493, 669258, 2016725595, 3105822136,
+      2351990348, 3309825929, 3527289374, 1080864515, 1384874277, 113345608, 147297217, 1383454458,
+      2304265654, 1988576411, 2834985947, 3038055140, 92455827, 1039741930, 1087563378, 1222984844
+    ]
+Results:
+  - Result: GroupHash
+    Rule: BufferExact
+    Actual: GroupHash
+    Expected: ExpectedGroupHash
+DescriptorSets:
+  - Resources:
+    - Name: Image
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Blocks
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupHash
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# Bug: TODO file an issue: Clang's SPIR-V backend crashes with "Cannot lower a
+# pointer cast without equal-width numeric types for Logical SPIR-V" on loops
+# that read groupshared memory or local arrays at addresses stepping by a
+# constant.
+# XFAIL: Clang && Vulkan
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

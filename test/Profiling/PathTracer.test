@@ -1,0 +1,286 @@
+#--- source.hlsl
+
+// Profiling workload: a Monte Carlo path tracer.
+//
+// A ground plane, a diffuse sphere, a fuzzy metal sphere, a mirror sphere and
+// a spherical area light under a sky gradient. Each pixel of a 64x64 image
+// traces 64 jittered paths of up to 4 bounces: intersect the scene, scatter
+// (cosine-weighted diffuse or perturbed reflection), and accumulate light
+// from the light sphere and the sky. Paths diverge after the first bounce,
+// so threads in a wave take different branches and loop counts.
+//
+// Random numbers are Hash(pixel, sample, bounce, dimension), so the same
+// paths are traced everywhere; only float rounding differs. Individual
+// paths can still diverge where rounding flips a hit or a reflection, so
+// each 8x8 group writes the mean of its 4,096 tone-mapped samples' colours,
+// compared within 0.001 against gen_expected.py's float64 numpy version. One
+// diverging path moves a group's mean by at most about 0.00024.
+
+#define SIZE 64
+#define GROUP 8
+#define SAMPLES 64
+#define BOUNCES 4
+#define SPHERES 4
+#define PI 3.14159265
+
+[[vk::binding(0)]] StructuredBuffer<float> In : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<float4> Image : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<float4> GroupMean : register(u1);
+
+groupshared float4 Partial[GROUP * GROUP];
+
+// Spheres: centre and radius; material: albedo and fuzz (metal) or
+// emission (light). Kinds: 0 diffuse, 1 metal, 2 light.
+static const float4 Spheres[SPHERES] = {
+  float4(0.0, 0.0, -1.0, 0.5), float4(-1.05, 0.0, -1.2, 0.5),
+  float4(1.05, 0.0, -1.2, 0.5), float4(0.0, 1.6, -1.4, 0.5)
+};
+static const float4 Materials[SPHERES] = {
+  float4(0.7, 0.3, 0.3, 0.0), float4(0.8, 0.8, 0.8, 0.3),
+  float4(0.8, 0.6, 0.2, 0.0), float4(4.0, 4.0, 3.5, 0.0)
+};
+static const uint Kinds[SPHERES] = { 0, 1, 1, 2 };
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+float Random(uint Base, uint N) { return float(Hash(Base + N) >> 8) / 16777216.0; }
+
+float3 RandomUnit(float U, float V) {
+  const float Z = 1.0 - 2.0 * U;
+  const float R = sqrt(max(0.0, 1.0 - Z * Z));
+  const float Phi = 2.0 * PI * V;
+  return float3(R * cos(Phi), R * sin(Phi), Z);
+}
+
+float3 Sky(float3 Dir) {
+  return lerp(float3(1.0, 1.0, 1.0), float3(0.5, 0.7, 1.0), (float3)(0.5 * (Dir.y + 1.0))) * 0.5;
+}
+
+// Nearest hit along the ray: returns t (or -1), the surface normal and what
+// was hit (SPHERES for the ground plane).
+float Intersect(float3 Origin, float3 Dir, out float3 N, out uint Id) {
+  float Best = 1e30;
+  Id = 0xFFFFFFFFu;
+  N = 0;
+  [unroll] for (uint I = 0; I < SPHERES; ++I) {
+    const float3 OC = Origin - Spheres[I].xyz;
+    const float B = dot(OC, Dir);
+    const float C = dot(OC, OC) - Spheres[I].w * Spheres[I].w;
+    const float Disc = B * B - C;
+    if (Disc > 0.0) {
+      const float Root = sqrt(Disc);
+      float T = -B - Root;
+      if (T < 0.001)
+        T = -B + Root;
+      if (T > 0.001 && T < Best) {
+        Best = T;
+        Id = I;
+        N = (Origin + Dir * T - Spheres[I].xyz) / Spheres[I].w;
+      }
+    }
+  }
+  // Ground plane y = -0.5.
+  if (Dir.y < 0.0) {
+    const float T = (-0.5 - Origin.y) / Dir.y;
+    if (T > 0.001 && T < Best) {
+      Best = T;
+      Id = SPHERES;
+      N = float3(0, 1, 0);
+    }
+  }
+  return Id == 0xFFFFFFFFu ? -1.0 : Best;
+}
+
+[numthreads(GROUP, GROUP, 1)]
+void main(uint3 DTID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID,
+          uint GIndex : SV_GroupIndex) {
+  const uint Pixel = DTID.y * SIZE + DTID.x;
+  const float3 Eye = float3(0.0, 0.3, 1.5);
+  const float3 Forward = normalize(float3(0.0, 0.1, -1.2) - Eye);
+  const float3 Right = normalize(cross(Forward, float3(0, 1, 0)));
+  const float3 Up = cross(Right, Forward);
+
+  float3 Sum = 0;
+  for (uint S = 0; S < SAMPLES; ++S) {
+    const uint Base = (Pixel * SAMPLES + S) * 64;
+    const float2 UV = ((float2(DTID.xy) + float2(Random(Base, 0), Random(Base, 1))) / SIZE * 2.0 - 1.0) *
+                      float2(1, -1);
+    float3 Origin = Eye;
+    float3 Dir = normalize(Forward * 1.2 + Right * UV.x + Up * UV.y);
+    float3 Throughput = 1.0 + In[Pixel];
+    float3 Radiance = 0;
+    for (uint Bounce = 0; Bounce < BOUNCES; ++Bounce) {
+      float3 N;
+      uint Id;
+      const float T = Intersect(Origin, Dir, N, Id);
+      if (T < 0.0) {
+        Radiance += Throughput * Sky(Dir);
+        break;
+      }
+      const uint Kind = Id < SPHERES ? Kinds[Id] : 0;
+      const float4 Material = Id < SPHERES ? Materials[Id] : float4(0.5, 0.5, 0.5, 0.0);
+      if (Kind == 2) {
+        Radiance += Throughput * Material.rgb;
+        break;
+      }
+      const float3 Unit = RandomUnit(Random(Base, 2 + Bounce * 2), Random(Base, 3 + Bounce * 2));
+      Origin = Origin + Dir * T + N * 0.001;
+      if (Kind == 0) {
+        const float3 Scatter = N + Unit;
+        Dir = dot(Scatter, Scatter) > 1e-8 ? normalize(Scatter) : N;
+      } else {
+        Dir = reflect(Dir, N) + Material.w * Unit;
+        if (dot(Dir, N) <= 0.0) {
+          Throughput = 0;
+          break;
+        }
+        Dir = normalize(Dir);
+      }
+      Throughput *= Material.rgb;
+    }
+    Sum += Radiance / (1.0 + Radiance);
+  }
+
+  const float4 Out = float4(Sum / SAMPLES, 1.0);
+  Image[Pixel] = Out;
+  Partial[GIndex] = Out;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = GROUP * GROUP / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupMean[GroupID.y * (SIZE / GROUP) + GroupID.x] = Partial[0] / (GROUP * GROUP);
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [8, 8, 1]
+Buffers:
+  - Name: In
+    Format: Float32
+    FillSize: 16384 # 64 x 64
+  - Name: Image
+    Format: Float32
+    Channels: 4
+    FillSize: 65536
+  - Name: GroupMean
+    Format: Float32
+    Channels: 4
+    FillSize: 1024 # 64 groups
+  - Name: ExpectedGroupMean
+    Format: Float32
+    Channels: 4
+    Data: [
+      0.241431251, 0.281075507, 0.333333343, 1,
+      0.239162579, 0.279854506, 0.333333343, 1,
+      0.237351999, 0.278882265, 0.333333343, 1,
+      0.463910043, 0.489236921, 0.513346374, 1,
+      0.461726308, 0.487208873, 0.51161027, 1,
+      0.23735638, 0.27888459, 0.333333343, 1,
+      0.239162952, 0.279854715, 0.333333343, 1,
+      0.241430104, 0.281074911, 0.333333343, 1,
+      0.25016126, 0.28580448, 0.333333343, 1,
+      0.248293087, 0.284788936, 0.333333343, 1,
+      0.246763006, 0.283958763, 0.333333343, 1,
+      0.699279368, 0.706035614, 0.696831584, 1,
+      0.697785735, 0.704645455, 0.695638001, 1,
+      0.246761635, 0.283958018, 0.333333343, 1,
+      0.248305991, 0.28479597, 0.333333343, 1,
+      0.250158042, 0.285802722, 0.333333343, 1,
+      0.260246694, 0.291326582, 0.333333343, 1,
+      0.259098411, 0.29069519, 0.333333343, 1,
+      0.258128762, 0.290162683, 0.333333343, 1,
+      0.333322793, 0.360839039, 0.394856781, 1,
+      0.333985627, 0.361462146, 0.395399302, 1,
+      0.258133352, 0.290165186, 0.333333343, 1,
+      0.259091675, 0.290691495, 0.333333343, 1,
+      0.260226339, 0.291315347, 0.333333343, 1,
+      0.218527704, 0.246918887, 0.285807282, 1,
+      0.222219512, 0.254820347, 0.298682809, 1,
+      0.247277081, 0.276844352, 0.318455517, 1,
+      0.212722793, 0.189825028, 0.220203295, 1,
+      0.210057363, 0.186713427, 0.216305301, 1,
+      0.247983828, 0.251890272, 0.208126768, 1,
+      0.224449843, 0.236474067, 0.215552285, 1,
+      0.218491435, 0.246855512, 0.285709649, 1,
+      0.129504561, 0.15992403, 0.201462492, 1,
+      0.124970376, 0.149942309, 0.184431985, 1,
+      0.0992234945, 0.106971093, 0.129222035, 1,
+      0.128502667, 0.0827156529, 0.102113567, 1,
+      0.129803255, 0.0819702744, 0.0979209244, 1,
+      0.0970982835, 0.0834531263, 0.0451189764, 1,
+      0.12561138, 0.125308469, 0.0851399302, 1,
+      0.129928261, 0.159869432, 0.200154334, 1,
+      0.127102986, 0.155234933, 0.194094077, 1,
+      0.115535215, 0.138593689, 0.171480566, 1,
+      0.103069447, 0.120704569, 0.149314314, 1,
+      0.0932981074, 0.102445841, 0.127416968, 1,
+      0.0940865055, 0.102307104, 0.123992354, 1,
+      0.107380949, 0.121393792, 0.140104234, 1,
+      0.114095271, 0.133020341, 0.153664559, 1,
+      0.126801863, 0.152282059, 0.183349878, 1,
+      0.134718627, 0.162940666, 0.202132538, 1,
+      0.137952238, 0.164984807, 0.203050241, 1,
+      0.134629518, 0.161449745, 0.199627787, 1,
+      0.135873631, 0.161854237, 0.198889747, 1,
+      0.13271758, 0.158788994, 0.1956902, 1,
+      0.136403307, 0.162296414, 0.198645279, 1,
+      0.13759017, 0.163938895, 0.199894786, 1,
+      0.136314124, 0.163140073, 0.199194357, 1,
+      0.13352707, 0.162205786, 0.20186235, 1,
+      0.137595892, 0.16618225, 0.205421507, 1,
+      0.134601578, 0.162651092, 0.20179002, 1,
+      0.134474099, 0.162579849, 0.201446936, 1,
+      0.136276767, 0.164439544, 0.202738762, 1,
+      0.136164844, 0.163670927, 0.201801538, 1,
+      0.1358601, 0.164062992, 0.2023267, 1,
+      0.134942099, 0.163596913, 0.20246911, 1
+    ]
+Results:
+  - Result: GroupMean
+    Rule: BufferFloatEpsilon
+    Epsilon: 0.001
+    Actual: GroupMean
+    Expected: ExpectedGroupMean
+DescriptorSets:
+  - Resources:
+    - Name: In
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Image
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupMean
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

@@ -1,0 +1,232 @@
+#--- source.hlsl
+
+// Profiling workload: Conway's Game of Life, bit-parallel, for many
+// generations.
+//
+// Each group runs its own 64x64 board (wrapping at the edges) for 512
+// generations in groupshared memory. Cells are bits: each of the 128 threads
+// owns 32 cells of one row and updates them all at once, counting the 8
+// neighbours with bit-sliced adders (bitwise full-adder logic on whole
+// words), with a barrier between generations. That makes it pure bitwise
+// integer work, with 512 barriers.
+//
+// Boards start from Hash(group * 128 + thread), about half alive, plus a
+// zero-filled buffer. Each group writes its final population and a checksum
+// of its final board. gen_expected.py computes them with numpy boolean arrays,
+// independently of the bit-parallel method used here.
+
+#define THREADS 128 // 64 rows x 2 words of 32 cells
+#define GENERATIONS 512
+
+[[vk::binding(0)]] StructuredBuffer<uint> Init : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<uint> GroupPopulation : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<uint> GroupHash : register(u1);
+
+// Two boards, used alternately as source and destination.
+groupshared uint Cells[2 * THREADS];
+groupshared uint PartialPop[THREADS];
+groupshared uint PartialHash[THREADS];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+// Adds one-bit-per-cell mask X into the 3-bit per-cell counter (S0, S1, S2).
+void AddBit(uint X, inout uint S0, inout uint S1, inout uint S2) {
+  uint C0 = S0 & X;
+  S0 ^= X;
+  uint C1 = S1 & C0;
+  S1 ^= C0;
+  S2 ^= C1;
+}
+
+[numthreads(THREADS, 1, 1)]
+void main(uint3 GroupID : SV_GroupID, uint GIndex : SV_GroupIndex) {
+  const uint Row = GIndex >> 1;
+  const uint Word = GIndex & 1;
+  const uint Seed = GroupID.x * THREADS + GIndex;
+  Cells[GIndex] = Init[Seed] + Hash(Seed);
+  GroupMemoryBarrierWithGroupSync();
+
+  const uint Up = (Row + 63) & 63;
+  const uint Down = (Row + 1) & 63;
+  for (uint Gen = 0; Gen < GENERATIONS; ++Gen) {
+    const uint Src = (Gen & 1) * THREADS;
+    const uint Dst = THREADS - Src;
+
+    uint S0 = 0, S1 = 0, S2 = 0;
+    uint Alive = 0;
+    [unroll] for (uint K = 0; K < 3; ++K) {
+      const uint R = K == 0 ? Up : (K == 1 ? Row : Down);
+      const uint Cur = Cells[Src + R * 2 + Word];
+      const uint Other = Cells[Src + R * 2 + (Word ^ 1)];
+      // Cell x-1 and x+1, wrapping across the row's two words.
+      const uint West = (Cur << 1) | (Other >> 31);
+      const uint East = (Cur >> 1) | (Other << 31);
+      AddBit(West, S0, S1, S2);
+      AddBit(East, S0, S1, S2);
+      if (K == 1)
+        Alive = Cur;
+      else
+        AddBit(Cur, S0, S1, S2);
+    }
+    // Alive next if 3 neighbours, or 2 and alive now (counts of 8 wrap to 0).
+    Cells[Dst + GIndex] = S1 & ~S2 & (S0 | Alive);
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  const uint Final = Cells[(GENERATIONS & 1) * THREADS + GIndex];
+  PartialPop[GIndex] = countbits(Final);
+  PartialHash[GIndex] = Final * Hash(Seed);
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride) {
+      PartialPop[GIndex] += PartialPop[GIndex + Stride];
+      PartialHash[GIndex] += PartialHash[GIndex + Stride];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0) {
+    GroupPopulation[GroupID.x] = PartialPop[0];
+    GroupHash[GroupID.x] = PartialHash[0];
+  }
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [256, 1, 1]
+Buffers:
+  - Name: Init
+    Format: UInt32
+    FillSize: 131072 # 256 boards x 128 words
+  - Name: GroupPopulation
+    Format: UInt32
+    FillSize: 1024 # 256 groups
+  - Name: GroupHash
+    Format: UInt32
+    FillSize: 1024
+  - Name: ExpectedGroupPopulation
+    Format: UInt32
+    Data: [
+      136, 169, 216, 227, 430, 250, 150, 188,
+      304, 78, 177, 191, 152, 247, 229, 219,
+      165, 188, 218, 180, 239, 187, 254, 257,
+      236, 163, 201, 257, 72, 109, 273, 283,
+      262, 265, 187, 294, 193, 226, 151, 256,
+      318, 168, 239, 358, 149, 272, 132, 112,
+      110, 201, 287, 274, 367, 187, 321, 400,
+      136, 276, 262, 289, 214, 294, 130, 141,
+      212, 210, 294, 265, 166, 198, 135, 212,
+      261, 103, 274, 115, 141, 232, 140, 330,
+      154, 245, 227, 340, 250, 244, 158, 264,
+      289, 186, 208, 207, 151, 169, 265, 298,
+      242, 245, 115, 258, 190, 220, 240, 99,
+      138, 287, 247, 227, 86, 196, 257, 210,
+      224, 267, 146, 211, 223, 303, 324, 377,
+      121, 235, 232, 263, 287, 138, 189, 362,
+      201, 138, 251, 253, 387, 226, 199, 233,
+      374, 146, 168, 160, 161, 358, 318, 310,
+      342, 114, 308, 257, 294, 175, 485, 218,
+      178, 278, 290, 225, 174, 321, 252, 254,
+      117, 145, 225, 306, 143, 391, 118, 151,
+      198, 185, 111, 146, 232, 125, 279, 194,
+      207, 190, 267, 392, 213, 152, 218, 267,
+      140, 252, 214, 125, 216, 185, 134, 157,
+      361, 315, 381, 273, 404, 337, 211, 169,
+      303, 145, 235, 131, 135, 218, 150, 353,
+      178, 110, 342, 121, 175, 142, 249, 194,
+      291, 222, 361, 245, 154, 269, 176, 197,
+      132, 154, 294, 262, 136, 218, 299, 315,
+      364, 128, 126, 113, 192, 133, 330, 262,
+      222, 162, 327, 365, 132, 190, 171, 230,
+      262, 302, 300, 335, 90, 261, 410, 353
+    ]
+  - Name: ExpectedGroupHash
+    Format: UInt32
+    Data: [
+      1607676819, 3689436244, 869372114, 287575268, 2696723849, 2363317460, 2808908217, 1895854829,
+      304491617, 738623104, 960308842, 1369849007, 310441685, 3702192535, 366252932, 2263034251,
+      4207050985, 2425620092, 1734255695, 2613164634, 2842484271, 2600528414, 141447911, 1306958517,
+      4056352895, 1301839547, 428315489, 1069116329, 1429224782, 1126820916, 341740825, 1082916737,
+      486778823, 1982991145, 2851844784, 947019076, 2270949913, 3547067064, 3949356426, 3564363547,
+      1970366582, 1098340174, 2886900043, 1829062228, 894849982, 69860595, 224180077, 2211659256,
+      2875311857, 2677291312, 1031261513, 3314841411, 945255105, 2941946195, 1902061923, 3199057343,
+      3608824540, 898938942, 114476715, 603117661, 503339212, 3818174770, 4015073291, 1940576280,
+      798535923, 2864377595, 156880604, 2733643829, 1794537503, 3438788290, 3227029533, 3779246467,
+      1350586499, 1426317400, 832336771, 2805917839, 1857837582, 2475931120, 4176442245, 129676485,
+      3440938475, 514895075, 1657804620, 1216807002, 3728646144, 1221159832, 4113026540, 2881868703,
+      2431864958, 4262759671, 3143984338, 3072053041, 3424761965, 1646789403, 208586282, 3655550627,
+      126795553, 3687333396, 689249496, 3886993665, 2151659639, 2753501015, 793503000, 2188840570,
+      1897139869, 3215576934, 85927916, 3662721181, 887318894, 1309558461, 749905760, 1148894892,
+      165445207, 1853973797, 192595909, 1453453430, 3124968095, 422897762, 2981255173, 3494865216,
+      563774502, 1959100943, 3923939918, 2246468876, 1614088972, 2686954383, 349067459, 1499826883,
+      2664740684, 4197727355, 1871626403, 321919132, 94967974, 499528161, 4253166945, 3331597244,
+      3762430605, 4056185156, 990773963, 957462772, 2304204524, 2856152929, 3128526206, 3230469805,
+      3053173945, 18660556, 1765773953, 475725506, 1517531428, 535094299, 3070931342, 3396827138,
+      2304659061, 1839412542, 708476698, 1244873452, 3272943692, 245636349, 1196979594, 1410373374,
+      3366921914, 3012176858, 2386660224, 193744799, 3795045016, 3258290448, 1401725096, 219963889,
+      654281070, 4052181960, 1709016571, 2626106872, 4196621354, 899434287, 2274400721, 1337675262,
+      1111838548, 2937567607, 2616301510, 1840959204, 2396889638, 2387442129, 609117593, 2508392232,
+      1630218142, 3710523241, 664002493, 2326409572, 1358881210, 2498145581, 459225408, 3710194177,
+      2425353597, 1815951140, 802208551, 2289099231, 1135757143, 2666678477, 1934780569, 85110960,
+      3990923525, 3819983301, 1316291350, 1009564602, 1322369195, 2227008626, 510797274, 3969332132,
+      1909263516, 3790642597, 829924062, 767177056, 2900726679, 3009338333, 536669198, 3081628736,
+      1108300899, 804636909, 1688601235, 1949549018, 4143483460, 2479979879, 659909870, 3553116087,
+      1102655018, 3167746394, 2706345511, 3772887617, 610251662, 2883221624, 2639506872, 352025722,
+      421747716, 2339542390, 3464935415, 2458953403, 3101800641, 1790157224, 973582249, 2840533394,
+      3539987481, 185944389, 307462621, 2540412539, 2808855158, 3499218071, 3694650729, 2435602340,
+      3920133716, 1997326014, 1714475887, 2822461696, 3809938526, 653179615, 2569460910, 3031020816
+    ]
+Results:
+  - Result: GroupPopulation
+    Rule: BufferExact
+    Actual: GroupPopulation
+    Expected: ExpectedGroupPopulation
+  - Result: GroupHash
+    Rule: BufferExact
+    Actual: GroupHash
+    Expected: ExpectedGroupHash
+DescriptorSets:
+  - Resources:
+    - Name: Init
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: GroupPopulation
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupHash
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# Bug: TODO file an issue: Clang's SPIR-V backend crashes with "Cannot lower a
+# pointer cast without equal-width numeric types for Logical SPIR-V" on loops
+# that read groupshared memory or local arrays at addresses stepping by a
+# constant.
+# XFAIL: Clang && Vulkan
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

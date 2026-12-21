@@ -1,0 +1,260 @@
+#--- source.hlsl
+
+// Profiling workload: a tiled software rasterizer in a compute shader, in
+// the style of the compute rasterizers engines use for small triangles.
+//
+// 2,048 small triangles with vertices in 4-bit sub-pixel fixed point are
+// drawn into a 512x512 buffer of triangle IDs, with a per-triangle depth.
+// Each group owns a 32x32 tile and works in two phases:
+//   1. Binning: each thread tests 8 triangles' bounding boxes against the
+//      tile; a groupshared prefix sum of the counts gives each triangle its
+//      slot in the tile's list, in triangle order, and the triangles' setup
+//      is stored there.
+//   2. Rasterizing: each thread owns a 2x2 block of pixels and tests every
+//      listed triangle with integer edge functions (a top-left rule decides
+//      samples exactly on an edge) and a depth test, so no atomics are
+//      needed. Ties in depth go to the earlier triangle.
+// Fixed-point edge functions make the result exact.
+//
+// Vertices come from Hash(triangle) plus a zero-filled buffer. Each pixel
+// gets its triangle's index + 1 (0 for none), and each group writes a
+// checksum of its tile. gen_expected.py rasterizes the triangles one at a
+// time with numpy, without tiles or binning.
+
+#define SIZE 512
+#define TILE 32
+#define TILES (SIZE / TILE)
+#define TRIANGLES 2048
+#define THREADS 256
+#define PER_THREAD (TRIANGLES / THREADS)
+#define MAX_LIST 256
+#define SUBPIXEL 16
+
+[[vk::binding(0)]] StructuredBuffer<int> VertexOffsets : register(t0);
+[[vk::binding(1)]] RWStructuredBuffer<uint> Pixels : register(u0);
+[[vk::binding(2)]] RWStructuredBuffer<uint> GroupHash : register(u1);
+
+groupshared uint Scan[THREADS];
+groupshared int ListX[3 * MAX_LIST];
+groupshared int ListY[3 * MAX_LIST];
+groupshared uint ListZ[MAX_LIST];
+groupshared uint ListId[MAX_LIST];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+struct Triangle {
+  int2 V[3];  // fixed point, counter-clockwise
+  uint Z;
+  bool Valid; // false if degenerate
+};
+
+int Edge(int2 A, int2 B, int2 P) {
+  return (B.x - A.x) * (P.y - A.y) - (B.y - A.y) * (P.x - A.x);
+}
+
+Triangle MakeTriangle(uint T) {
+  const uint H0 = Hash(T * 4);
+  const int2 Center = int2(H0 & 511, (H0 >> 9) & 511) * SUBPIXEL + SUBPIXEL / 2;
+  Triangle Tri;
+  [unroll] for (uint I = 0; I < 3; ++I) {
+    const uint H = Hash(T * 4 + 1 + I);
+    Tri.V[I] = Center + int2(int(H & 0x3FF) - 512, int((H >> 10) & 0x3FF) - 512) +
+               int2(VertexOffsets[T * 6 + I * 2], VertexOffsets[T * 6 + I * 2 + 1]);
+  }
+  Tri.Z = H0 >> 18;
+  const int Area = Edge(Tri.V[0], Tri.V[1], Tri.V[2]);
+  if (Area < 0) {
+    int2 Tmp = Tri.V[1];
+    Tri.V[1] = Tri.V[2];
+    Tri.V[2] = Tmp;
+  }
+  Tri.Valid = Area != 0;
+  return Tri;
+}
+
+// A sample exactly on an edge belongs to the triangle only for "top-left"
+// edges, so shared edges are drawn once.
+bool Covers(int2 A, int2 B, int2 P) {
+  const int E = Edge(A, B, P);
+  return E > 0 || (E == 0 && (B.y < A.y || (B.y == A.y && B.x > A.x)));
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 GroupID : SV_GroupID, uint3 GTID : SV_GroupThreadID,
+          uint GIndex : SV_GroupIndex) {
+  // Sample positions covered by this tile, in fixed point.
+  const int2 TileMin = int2(GroupID.xy) * TILE * SUBPIXEL + SUBPIXEL / 2;
+  const int2 TileMax = TileMin + (TILE - 1) * SUBPIXEL;
+
+  // 1. Bin this thread's triangles.
+  uint Mask = 0;
+  uint Count = 0;
+  [unroll] for (uint K = 0; K < PER_THREAD; ++K) {
+    const Triangle Tri = MakeTriangle(GIndex * PER_THREAD + K);
+    const int2 Lo = min(min(Tri.V[0], Tri.V[1]), Tri.V[2]);
+    const int2 Hi = max(max(Tri.V[0], Tri.V[1]), Tri.V[2]);
+    if (Tri.Valid && all(Hi >= TileMin) && all(Lo <= TileMax)) {
+      Mask |= 1u << K;
+      ++Count;
+    }
+  }
+  Scan[GIndex] = Count;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Offset = 1; Offset < THREADS; Offset *= 2) {
+    uint V = Scan[GIndex];
+    if (GIndex >= Offset)
+      V += Scan[GIndex - Offset];
+    GroupMemoryBarrierWithGroupSync();
+    Scan[GIndex] = V;
+    GroupMemoryBarrierWithGroupSync();
+  }
+  const uint Total = min(Scan[THREADS - 1], (uint)MAX_LIST);
+  uint Slot = Scan[GIndex] - Count;
+  [unroll] for (uint K2 = 0; K2 < PER_THREAD; ++K2) {
+    if (Mask & (1u << K2)) {
+      if (Slot < MAX_LIST) {
+        const uint T = GIndex * PER_THREAD + K2;
+        const Triangle Tri = MakeTriangle(T);
+        [unroll] for (uint I = 0; I < 3; ++I) {
+          ListX[Slot * 3 + I] = Tri.V[I].x;
+          ListY[Slot * 3 + I] = Tri.V[I].y;
+        }
+        ListZ[Slot] = Tri.Z;
+        ListId[Slot] = T + 1;
+      }
+      ++Slot;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  // 2. Rasterize this thread's 2x2 pixels against the tile's list.
+  uint BestZ[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+  uint BestId[4] = { 0, 0, 0, 0 };
+  const uint2 Pixel0 = GroupID.xy * TILE + GTID.xy * 2;
+  for (uint L = 0; L < Total; ++L) {
+    const int2 A = int2(ListX[L * 3 + 0], ListY[L * 3 + 0]);
+    const int2 B = int2(ListX[L * 3 + 1], ListY[L * 3 + 1]);
+    const int2 C = int2(ListX[L * 3 + 2], ListY[L * 3 + 2]);
+    const uint Z = ListZ[L];
+    [unroll] for (uint Q = 0; Q < 4; ++Q) {
+      const int2 P = int2(Pixel0 + uint2(Q & 1, Q >> 1)) * SUBPIXEL + SUBPIXEL / 2;
+      if (Covers(A, B, P) && Covers(B, C, P) && Covers(C, A, P) && Z < BestZ[Q]) {
+        BestZ[Q] = Z;
+        BestId[Q] = ListId[L];
+      }
+    }
+  }
+
+  uint H = 0;
+  [unroll] for (uint Q2 = 0; Q2 < 4; ++Q2) {
+    const uint2 P = Pixel0 + uint2(Q2 & 1, Q2 >> 1);
+    const uint Index = P.y * SIZE + P.x;
+    Pixels[Index] = BestId[Q2];
+    H += BestId[Q2] * Hash(Index);
+  }
+  // The scan buffer's last reads were before the barrier above.
+  Scan[GIndex] = H;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Scan[GIndex] += Scan[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupHash[GroupID.y * TILES + GroupID.x] = Scan[0];
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [16, 16, 1]
+Buffers:
+  - Name: VertexOffsets
+    Format: Int32
+    FillSize: 49152 # 2048 triangles x 3 vertices x 2 coordinates
+  - Name: Pixels
+    Format: UInt32
+    FillSize: 1048576 # 512 x 512
+  - Name: GroupHash
+    Format: UInt32
+    FillSize: 1024 # 256 tiles
+  - Name: ExpectedGroupHash
+    Format: UInt32
+    Data: [
+      80892402, 3408626361, 2441866066, 3768238423, 118694815, 2746477906, 3084105404, 331936846,
+      3638454211, 2066497622, 3954507397, 3374383986, 2084178729, 3192839702, 1137740490, 94481547,
+      2811096295, 4176667739, 1160993000, 3998227234, 1051107101, 761266632, 5437580, 1011632327,
+      2322366703, 75711306, 3302547944, 3039512683, 1621843105, 4227984962, 3010515012, 997487018,
+      3071347243, 2257108787, 1442740384, 2533709962, 3833672361, 3783014123, 1925313111, 3460239137,
+      487766390, 3364461, 174827860, 2295866170, 3784449850, 3824107299, 430168567, 3217230604,
+      812248620, 2212533185, 2473954090, 2781315537, 3927234985, 2792840353, 3773041117, 1845990791,
+      4188934985, 2119049225, 1115951060, 2999551990, 3076489010, 1219058122, 1822475579, 2441053134,
+      2409886220, 2951886106, 1663131329, 2582643667, 3990894099, 3087849922, 3479861458, 2744177222,
+      1243556053, 488535527, 2293561572, 2995131064, 2807299678, 3206156508, 3189087698, 2791934524,
+      2062130777, 342741069, 474956597, 2195349257, 498671445, 2267550817, 4285859305, 1920014349,
+      319739907, 3796659152, 2258388509, 329778211, 1317626530, 869833398, 1680666057, 1679943777,
+      3533789686, 456132204, 3343971209, 2400876189, 1127512888, 2388136482, 3149605998, 1402702918,
+      3817786001, 1175201190, 1660460996, 3207628340, 724003681, 1480860711, 4076027754, 2368858003,
+      2352028946, 3204651538, 2537761035, 2910330536, 259189545, 3622804124, 1478866654, 3532835463,
+      1510132775, 3248681677, 250885635, 3698552917, 2246633467, 2612281590, 3347574184, 3677829688,
+      3229559921, 4069771732, 3345115656, 3213098505, 135110698, 2172768947, 2818638973, 1436966864,
+      2461900389, 2521113731, 1155355921, 630512601, 720290853, 4252053973, 1213085037, 2290795195,
+      1298152081, 2739854602, 3997613862, 1445159710, 600525271, 3217058528, 3522676313, 1337977516,
+      3483663479, 2672910509, 3854296200, 2521279589, 3975454912, 3511367123, 3793054367, 3881018778,
+      1393960809, 2395740487, 965465680, 1755231147, 3876063544, 970148685, 765425833, 1700442445,
+      1285223059, 3331542478, 1423668607, 1896837271, 3436532210, 1956336076, 3500950306, 1086072711,
+      1951007910, 1426050897, 1579154892, 953912961, 3579614533, 279463456, 2177090588, 2555778591,
+      1081550860, 2945990812, 2064065560, 1331210593, 2919237140, 1964296378, 1843107327, 3762517526,
+      3517506553, 3620289885, 2039701684, 1191767271, 3843432088, 2609926585, 64466576, 2653967265,
+      2595592899, 465988059, 550934040, 3391409521, 1899718584, 1636514581, 2207211171, 2364717984,
+      1493897202, 164395520, 3955521689, 1823544193, 3643800739, 2253714172, 3335096018, 349098435,
+      3211888485, 755595308, 2574629439, 3045377041, 4109948414, 3057912537, 2372114848, 3704129435,
+      3458695337, 3174467184, 2725596984, 524971483, 2041148069, 158265110, 1798250802, 429767349,
+      590286870, 2273208127, 3039083577, 2032758936, 624218557, 2373814995, 3093319932, 36986237,
+      278216040, 919718069, 4118034419, 131517277, 3286301210, 1818733291, 915193662, 2994201066,
+      3178938945, 4095173202, 667813698, 1214334431, 100951517, 4280538381, 3756738444, 1641208612
+    ]
+Results:
+  - Result: GroupHash
+    Rule: BufferExact
+    Actual: GroupHash
+    Expected: ExpectedGroupHash
+DescriptorSets:
+  - Resources:
+    - Name: VertexOffsets
+      Kind: StructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: Pixels
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+    - Name: GroupHash
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 2
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o
