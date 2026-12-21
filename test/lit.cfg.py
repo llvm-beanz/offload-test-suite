@@ -376,6 +376,10 @@ if config.offloadtest_enable_debug:
     offloader_args.append("-debug-layer")
 if config.offloadtest_enable_validation:
     offloader_args.append("-validation-layer")
+# Pipelines are compiled from scratch each time, so profiles don't depend on
+# what ran before.
+if offloader_launcher:
+    offloader_args.append("-disable-pipeline-cache")
 if config.offloadtest_shader_analyzer:
     offloader_args.append(f'-shader-analyzer="{config.offloadtest_shader_analyzer}"')
     config.available_features.add("shader-analyzer")

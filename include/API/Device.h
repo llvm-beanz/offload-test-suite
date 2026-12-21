@@ -50,6 +50,10 @@ struct Pipeline;
 struct DeviceConfig {
   bool EnableDebugLayer = false;
   bool EnableValidationLayer = false;
+  // Compile pipelines from scratch rather than reusing earlier compilations, so
+  // that pipeline creation takes the same time on every run. Only DirectX
+  // offers this, for the device that runs the pipeline.
+  bool DisablePipelineCache = false;
 };
 
 struct InputLayoutDesc {
