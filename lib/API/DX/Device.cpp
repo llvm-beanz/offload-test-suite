@@ -1419,6 +1419,8 @@ public:
   DescriptorAllocator DSVAllocator;
   DescriptorAllocator CSUAllocator;
   DescriptorAllocator SamplerAllocator;
+  bool DisablePipelineCache = false;
+  bool PipelineCacheDisabled = false;
 
   DXDevice(ComPtr<IDXCoreAdapter> A, ComPtr<ID3D12DeviceX> D, DXQueue Q,
            DescriptorAllocator RTVAllocator, DescriptorAllocator DSVAllocator,
@@ -1458,8 +1460,43 @@ public:
   DXDevice &operator=(const DXDevice &) = delete;
 
   ~DXDevice() override {
+    // The documentation doesn't say how long the setting lasts, so put it back
+    // in case it outlives the process.
+    if (PipelineCacheDisabled) {
+      ComPtr<ID3D12Device9> Device9;
+      if (SUCCEEDED(Device.As(&Device9)))
+        Device9->ShaderCacheControl(AllShaderCaches,
+                                    D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE);
+    }
     const std::lock_guard<std::mutex> Lock(SignalHandlerMutex);
     llvm::erase(SignalHandlerDevices, Device.Get());
+  }
+
+  static constexpr D3D12_SHADER_CACHE_KIND_FLAGS AllShaderCaches =
+      D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER |
+      D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS |
+      D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED |
+      D3D12_SHADER_CACHE_KIND_FLAG_APPLICATION_MANAGED;
+
+  // Done here rather than when the device is created, since every adapter gets
+  // a device even when another API runs the test.
+  llvm::Error disablePipelineCache() {
+    if (!DisablePipelineCache || PipelineCacheDisabled)
+      return llvm::Error::success();
+    ComPtr<ID3D12Device9> Device9;
+    if (auto Err = HR::toError(Device.As(&Device9),
+                               "Disabling the pipeline cache needs "
+                               "ID3D12Device9 (Windows build 20348 or later)"))
+      return Err;
+    // Driver-managed caches treat this as a hint.
+    if (auto Err = HR::toError(
+            Device9->ShaderCacheControl(
+                AllShaderCaches, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE),
+            "Failed to disable the pipeline cache. This needs Windows "
+            "Developer Mode."))
+      return Err;
+    PipelineCacheDisabled = true;
+    return llvm::Error::success();
   }
 
   llvm::StringRef getAPIName() const override { return "DirectX"; }
@@ -2680,11 +2717,13 @@ public:
     if (!SamplerHeapOrErr)
       return SamplerHeapOrErr.takeError();
 
-    return std::make_unique<DXDevice>(
+    auto DXDev = std::make_unique<DXDevice>(
         Adapter, Device, std::move(*GraphicsQueueOrErr),
         std::move(*RTVHeapOrErr), std::move(*DSVHeapOrErr),
         std::move(*CSUHeapOrErr), std::move(*SamplerHeapOrErr),
         std::string(DescVec.data()), std::move(DriverVer));
+    DXDev->DisablePipelineCache = Config.DisablePipelineCache;
+    return DXDev;
   }
 
   const Capabilities &getCapabilities() override {
@@ -3329,6 +3368,8 @@ public:
 
   llvm::Error executeProgram(Pipeline &P) override {
     llvm::outs() << "Configuring execution on device: " << Description << "\n";
+    if (auto Err = disablePipelineCache())
+      return Err;
 
     ComPtr<ID3D12DescriptorHeap> DescHeap, SamplerHeap;
     if (auto Err = createDescriptorHeaps(P, DescHeap, SamplerHeap))

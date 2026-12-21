@@ -65,6 +65,11 @@ static cl::opt<bool> Validation("validation-layer",
 
 static cl::opt<bool> UseWarp("warp", cl::desc("Use warp"));
 
+static cl::opt<bool> DisablePipelineCache(
+    "disable-pipeline-cache",
+    cl::desc("Turn off the shader caches that make creating the same pipeline "
+             "faster the next time (DirectX only; needs Developer Mode)"));
+
 static cl::opt<std::string> AdapterRegex(
     "adapter-regex",
     cl::desc(
@@ -127,7 +132,7 @@ static bool matchesRegexIgnoreCase(StringRef GPUDescription,
 }
 
 static Error run() {
-  const DeviceConfig Config = {Debug, Validation};
+  const DeviceConfig Config = {Debug, Validation, DisablePipelineCache};
   auto DevicesOrErr = initializeDevices(Config);
   if (!DevicesOrErr)
     return DevicesOrErr.takeError();
