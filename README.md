@@ -137,7 +137,11 @@ To collect traces while running lit tests, configure CMake with
 profile (default: `all`).
 
 Lit adds `-ftime-trace=<path>` to compiler commands and `-time-trace=<path>` to
-offloader commands for the selected mode. Each invocation gets a separate
+offloader commands for the selected mode. When offloader commands are profiled,
+lit also passes `-disable-pipeline-cache`, so that DirectX compiles each pipeline
+from scratch rather than reusing a compilation from an earlier run. This needs
+Windows Developer Mode, and has no effect on Vulkan or Metal, which don't offer a
+way to turn off a driver's own caches. Each invocation gets a separate
 `compile-*/trace.json` or `runtime-*/trace.json` beneath the test's
 `Output/<test-name>.tmp.profiles` directory in the build tree. Existing explicit
 trace options in a test are preserved instead of adding another option.
