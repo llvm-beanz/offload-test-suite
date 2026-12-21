@@ -124,7 +124,7 @@ Buffers:
   - Name: Input
     Format: Float16
     Channels: 4
-    FillSize: 802816 # 4 x 56 x 56 x 64 halves x 2 bytes
+    FillSize: 1605632 # 4 x 56 x 56 x 64 halves x 2 bytes
   - Name: Weights
     Format: Float16
     Channels: 4
@@ -132,7 +132,7 @@ Buffers:
   - Name: Output
     Format: Float16
     Channels: 4
-    FillSize: 802816
+    FillSize: 1605632
   - Name: GroupHash
     Format: UInt32
     FillSize: 784 # 196 groups
