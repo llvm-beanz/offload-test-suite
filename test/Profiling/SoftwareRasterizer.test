@@ -3,9 +3,11 @@
 // Profiling workload: a tiled software rasterizer in a compute shader, in
 // the style of the compute rasterizers engines use for small triangles.
 //
-// 2,048 small triangles with vertices in 4-bit sub-pixel fixed point are
+// 65,536 small triangles with vertices in 4-bit sub-pixel fixed point are
 // drawn into a 512x512 buffer of triangle IDs, with a per-triangle depth.
-// Each group owns a 32x32 tile and works in two phases:
+// Each group owns a 32x32 tile and draws the triangles in 32 batches of
+// 2,048, so that a batch's list fits in groupshared memory. Each batch takes
+// two phases:
 //   1. Binning: each thread tests 8 triangles' bounding boxes against the
 //      tile; a groupshared prefix sum of the counts gives each triangle its
 //      slot in the tile's list, in triangle order, and the triangles' setup
@@ -13,7 +15,8 @@
 //   2. Rasterizing: each thread owns a 2x2 block of pixels and tests every
 //      listed triangle with integer edge functions (a top-left rule decides
 //      samples exactly on an edge) and a depth test, so no atomics are
-//      needed. Ties in depth go to the earlier triangle.
+//      needed. Ties in depth go to the earlier triangle. Each thread keeps
+//      its pixels' nearest depth and triangle from batch to batch.
 // Fixed-point edge functions make the result exact.
 //
 // Vertices come from Hash(triangle) plus a zero-filled buffer. Each pixel
@@ -24,9 +27,11 @@
 #define SIZE 512
 #define TILE 32
 #define TILES (SIZE / TILE)
-#define TRIANGLES 2048
+#define BATCHES 32
+#define BATCH_TRIANGLES 2048
+#define TRIANGLES (BATCHES * BATCH_TRIANGLES)
 #define THREADS 256
-#define PER_THREAD (TRIANGLES / THREADS)
+#define PER_THREAD (BATCH_TRIANGLES / THREADS)
 #define MAX_LIST 256
 #define SUBPIXEL 16
 
@@ -93,63 +98,70 @@ void main(uint3 GroupID : SV_GroupID, uint3 GTID : SV_GroupThreadID,
   const int2 TileMin = int2(GroupID.xy) * TILE * SUBPIXEL + SUBPIXEL / 2;
   const int2 TileMax = TileMin + (TILE - 1) * SUBPIXEL;
 
-  // 1. Bin this thread's triangles.
-  uint Mask = 0;
-  uint Count = 0;
-  [unroll] for (uint K = 0; K < PER_THREAD; ++K) {
-    const Triangle Tri = MakeTriangle(GIndex * PER_THREAD + K);
-    const int2 Lo = min(min(Tri.V[0], Tri.V[1]), Tri.V[2]);
-    const int2 Hi = max(max(Tri.V[0], Tri.V[1]), Tri.V[2]);
-    if (Tri.Valid && all(Hi >= TileMin) && all(Lo <= TileMax)) {
-      Mask |= 1u << K;
-      ++Count;
-    }
-  }
-  Scan[GIndex] = Count;
-  GroupMemoryBarrierWithGroupSync();
-  for (uint Offset = 1; Offset < THREADS; Offset *= 2) {
-    uint V = Scan[GIndex];
-    if (GIndex >= Offset)
-      V += Scan[GIndex - Offset];
-    GroupMemoryBarrierWithGroupSync();
-    Scan[GIndex] = V;
-    GroupMemoryBarrierWithGroupSync();
-  }
-  const uint Total = min(Scan[THREADS - 1], (uint)MAX_LIST);
-  uint Slot = Scan[GIndex] - Count;
-  [unroll] for (uint K2 = 0; K2 < PER_THREAD; ++K2) {
-    if (Mask & (1u << K2)) {
-      if (Slot < MAX_LIST) {
-        const uint T = GIndex * PER_THREAD + K2;
-        const Triangle Tri = MakeTriangle(T);
-        [unroll] for (uint I = 0; I < 3; ++I) {
-          ListX[Slot * 3 + I] = Tri.V[I].x;
-          ListY[Slot * 3 + I] = Tri.V[I].y;
-        }
-        ListZ[Slot] = Tri.Z;
-        ListId[Slot] = T + 1;
-      }
-      ++Slot;
-    }
-  }
-  GroupMemoryBarrierWithGroupSync();
-
-  // 2. Rasterize this thread's 2x2 pixels against the tile's list.
   uint BestZ[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
   uint BestId[4] = { 0, 0, 0, 0 };
   const uint2 Pixel0 = GroupID.xy * TILE + GTID.xy * 2;
-  for (uint L = 0; L < Total; ++L) {
-    const int2 A = int2(ListX[L * 3 + 0], ListY[L * 3 + 0]);
-    const int2 B = int2(ListX[L * 3 + 1], ListY[L * 3 + 1]);
-    const int2 C = int2(ListX[L * 3 + 2], ListY[L * 3 + 2]);
-    const uint Z = ListZ[L];
-    [unroll] for (uint Q = 0; Q < 4; ++Q) {
-      const int2 P = int2(Pixel0 + uint2(Q & 1, Q >> 1)) * SUBPIXEL + SUBPIXEL / 2;
-      if (Covers(A, B, P) && Covers(B, C, P) && Covers(C, A, P) && Z < BestZ[Q]) {
-        BestZ[Q] = Z;
-        BestId[Q] = ListId[L];
+
+  for (uint Batch = 0; Batch < BATCHES; ++Batch) {
+    const uint First = Batch * BATCH_TRIANGLES + GIndex * PER_THREAD;
+
+    // 1. Bin this thread's triangles.
+    uint Mask = 0;
+    uint Count = 0;
+    [unroll] for (uint K = 0; K < PER_THREAD; ++K) {
+      const Triangle Tri = MakeTriangle(First + K);
+      const int2 Lo = min(min(Tri.V[0], Tri.V[1]), Tri.V[2]);
+      const int2 Hi = max(max(Tri.V[0], Tri.V[1]), Tri.V[2]);
+      if (Tri.Valid && all(Hi >= TileMin) && all(Lo <= TileMax)) {
+        Mask |= 1u << K;
+        ++Count;
       }
     }
+    Scan[GIndex] = Count;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint Offset = 1; Offset < THREADS; Offset *= 2) {
+      uint V = Scan[GIndex];
+      if (GIndex >= Offset)
+        V += Scan[GIndex - Offset];
+      GroupMemoryBarrierWithGroupSync();
+      Scan[GIndex] = V;
+      GroupMemoryBarrierWithGroupSync();
+    }
+    const uint Total = min(Scan[THREADS - 1], (uint)MAX_LIST);
+    uint Slot = Scan[GIndex] - Count;
+    [unroll] for (uint K2 = 0; K2 < PER_THREAD; ++K2) {
+      if (Mask & (1u << K2)) {
+        if (Slot < MAX_LIST) {
+          const uint T = First + K2;
+          const Triangle Tri = MakeTriangle(T);
+          [unroll] for (uint I = 0; I < 3; ++I) {
+            ListX[Slot * 3 + I] = Tri.V[I].x;
+            ListY[Slot * 3 + I] = Tri.V[I].y;
+          }
+          ListZ[Slot] = Tri.Z;
+          ListId[Slot] = T + 1;
+        }
+        ++Slot;
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2. Rasterize this thread's 2x2 pixels against the tile's list.
+    for (uint L = 0; L < Total; ++L) {
+      const int2 A = int2(ListX[L * 3 + 0], ListY[L * 3 + 0]);
+      const int2 B = int2(ListX[L * 3 + 1], ListY[L * 3 + 1]);
+      const int2 C = int2(ListX[L * 3 + 2], ListY[L * 3 + 2]);
+      const uint Z = ListZ[L];
+      [unroll] for (uint Q = 0; Q < 4; ++Q) {
+        const int2 P = int2(Pixel0 + uint2(Q & 1, Q >> 1)) * SUBPIXEL + SUBPIXEL / 2;
+        if (Covers(A, B, P) && Covers(B, C, P) && Covers(C, A, P) && Z < BestZ[Q]) {
+          BestZ[Q] = Z;
+          BestId[Q] = ListId[L];
+        }
+      }
+    }
+    // Everyone is done with this batch's lists before the next one is binned.
+    GroupMemoryBarrierWithGroupSync();
   }
 
   uint H = 0;
@@ -159,7 +171,7 @@ void main(uint3 GroupID : SV_GroupID, uint3 GTID : SV_GroupThreadID,
     Pixels[Index] = BestId[Q2];
     H += BestId[Q2] * Hash(Index);
   }
-  // The scan buffer's last reads were before the barrier above.
+  // The scan buffer's last reads were before the last batch's barrier.
   Scan[GIndex] = H;
   GroupMemoryBarrierWithGroupSync();
   for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
@@ -181,7 +193,7 @@ DispatchParameters:
 Buffers:
   - Name: VertexOffsets
     Format: Int32
-    FillSize: 49152 # 2048 triangles x 3 vertices x 2 coordinates
+    FillSize: 1572864 # 65536 triangles x 3 vertices x 2 coordinates
   - Name: Pixels
     Format: UInt32
     FillSize: 1048576 # 512 x 512
@@ -191,38 +203,38 @@ Buffers:
   - Name: ExpectedGroupHash
     Format: UInt32
     Data: [
-      80892402, 3408626361, 2441866066, 3768238423, 118694815, 2746477906, 3084105404, 331936846,
-      3638454211, 2066497622, 3954507397, 3374383986, 2084178729, 3192839702, 1137740490, 94481547,
-      2811096295, 4176667739, 1160993000, 3998227234, 1051107101, 761266632, 5437580, 1011632327,
-      2322366703, 75711306, 3302547944, 3039512683, 1621843105, 4227984962, 3010515012, 997487018,
-      3071347243, 2257108787, 1442740384, 2533709962, 3833672361, 3783014123, 1925313111, 3460239137,
-      487766390, 3364461, 174827860, 2295866170, 3784449850, 3824107299, 430168567, 3217230604,
-      812248620, 2212533185, 2473954090, 2781315537, 3927234985, 2792840353, 3773041117, 1845990791,
-      4188934985, 2119049225, 1115951060, 2999551990, 3076489010, 1219058122, 1822475579, 2441053134,
-      2409886220, 2951886106, 1663131329, 2582643667, 3990894099, 3087849922, 3479861458, 2744177222,
-      1243556053, 488535527, 2293561572, 2995131064, 2807299678, 3206156508, 3189087698, 2791934524,
-      2062130777, 342741069, 474956597, 2195349257, 498671445, 2267550817, 4285859305, 1920014349,
-      319739907, 3796659152, 2258388509, 329778211, 1317626530, 869833398, 1680666057, 1679943777,
-      3533789686, 456132204, 3343971209, 2400876189, 1127512888, 2388136482, 3149605998, 1402702918,
-      3817786001, 1175201190, 1660460996, 3207628340, 724003681, 1480860711, 4076027754, 2368858003,
-      2352028946, 3204651538, 2537761035, 2910330536, 259189545, 3622804124, 1478866654, 3532835463,
-      1510132775, 3248681677, 250885635, 3698552917, 2246633467, 2612281590, 3347574184, 3677829688,
-      3229559921, 4069771732, 3345115656, 3213098505, 135110698, 2172768947, 2818638973, 1436966864,
-      2461900389, 2521113731, 1155355921, 630512601, 720290853, 4252053973, 1213085037, 2290795195,
-      1298152081, 2739854602, 3997613862, 1445159710, 600525271, 3217058528, 3522676313, 1337977516,
-      3483663479, 2672910509, 3854296200, 2521279589, 3975454912, 3511367123, 3793054367, 3881018778,
-      1393960809, 2395740487, 965465680, 1755231147, 3876063544, 970148685, 765425833, 1700442445,
-      1285223059, 3331542478, 1423668607, 1896837271, 3436532210, 1956336076, 3500950306, 1086072711,
-      1951007910, 1426050897, 1579154892, 953912961, 3579614533, 279463456, 2177090588, 2555778591,
-      1081550860, 2945990812, 2064065560, 1331210593, 2919237140, 1964296378, 1843107327, 3762517526,
-      3517506553, 3620289885, 2039701684, 1191767271, 3843432088, 2609926585, 64466576, 2653967265,
-      2595592899, 465988059, 550934040, 3391409521, 1899718584, 1636514581, 2207211171, 2364717984,
-      1493897202, 164395520, 3955521689, 1823544193, 3643800739, 2253714172, 3335096018, 349098435,
-      3211888485, 755595308, 2574629439, 3045377041, 4109948414, 3057912537, 2372114848, 3704129435,
-      3458695337, 3174467184, 2725596984, 524971483, 2041148069, 158265110, 1798250802, 429767349,
-      590286870, 2273208127, 3039083577, 2032758936, 624218557, 2373814995, 3093319932, 36986237,
-      278216040, 919718069, 4118034419, 131517277, 3286301210, 1818733291, 915193662, 2994201066,
-      3178938945, 4095173202, 667813698, 1214334431, 100951517, 4280538381, 3756738444, 1641208612
+      1201621492, 3631916047, 1027927041, 1494778472, 3236075093, 3967429555, 1629125919, 2189805081,
+      3446391904, 2489753602, 872727303, 2992584153, 3065198678, 1109603989, 2189581683, 1739275787,
+      4137545834, 644205128, 1530029690, 3871793803, 1052328153, 2880917497, 3292991049, 3660663571,
+      2847753400, 3471350815, 2227938352, 844595829, 1970728746, 2993137136, 745178639, 1706056261,
+      3950427719, 3574446428, 1788682964, 3140502570, 2488933480, 3524078099, 282212440, 1339367063,
+      3018712777, 1342730870, 1418103240, 3598461941, 198800854, 3589485368, 999840180, 3607860064,
+      1181001527, 1776778399, 2206083219, 3385343130, 3048854264, 741183702, 947794274, 432019668,
+      2945870217, 104831567, 492182317, 1431490526, 1522412739, 1824926944, 2736653519, 650602184,
+      2332216433, 747015522, 4178384140, 2443209719, 2428725565, 3358977494, 3877257481, 450067885,
+      3089389344, 3327235082, 4126489800, 972534715, 2314027285, 3100232235, 1408482790, 2065533336,
+      2018716579, 293546311, 2906776687, 1171994187, 2093564538, 3237284687, 2217915101, 1638575430,
+      3728972603, 4042290015, 1395590217, 4244683039, 1074015742, 333599706, 1278728920, 2149747886,
+      193248754, 3604839925, 1943352798, 346745069, 3791366288, 3501698269, 1633840175, 2244578387,
+      744116733, 907150570, 3338701576, 3109954089, 3349662957, 2917680913, 3869813221, 3923480990,
+      909719005, 953791180, 3406535796, 2013999072, 1009095874, 1095753740, 3640715361, 3918189081,
+      4167645743, 1701179054, 631291927, 2117332255, 1549093117, 4239634213, 3194676548, 3925303465,
+      711592365, 693308171, 3141013219, 794021419, 3436028197, 104773703, 1762925417, 1730336511,
+      3410166683, 750487677, 3934738737, 3858958748, 3371472109, 2816816237, 347345198, 3934521896,
+      264932552, 501560555, 210160562, 4199444940, 3320424681, 1930480121, 4052488810, 1859772437,
+      3491196279, 1411356778, 3300990563, 2204848572, 3471134287, 2981710109, 3618721397, 834116294,
+      181503085, 3797756035, 719028262, 1725362749, 501314324, 1994431012, 3175797171, 1337737865,
+      229754073, 3105197811, 783832976, 3191309522, 3813331112, 1614991521, 2747138297, 1787908901,
+      1330798072, 2131616789, 3142403192, 1193546809, 2941128980, 1591048619, 444621906, 3041106565,
+      1132304579, 2987740192, 3179452049, 2703722959, 1741696652, 382837552, 3074444762, 440714424,
+      2993481333, 995228406, 3243127214, 954406354, 2347434830, 597877445, 3353315200, 4188979560,
+      4272762369, 3275812590, 2609029671, 454073694, 2641034902, 1317056094, 2176483485, 3053572199,
+      1282399506, 3474811390, 3038212796, 3926277768, 3673610787, 3915257817, 2432579768, 2715374231,
+      1809689218, 2270299927, 2960600790, 1913274840, 1040434904, 302885268, 2975990260, 2070380606,
+      314547804, 1445888507, 1094136521, 3873745928, 426786328, 1724536922, 4208070061, 1614262128,
+      3212729463, 2267625099, 2255692864, 2477825977, 2754730122, 4278855163, 4154463583, 3984882620,
+      1389025734, 3284659172, 2035291201, 2957013215, 954140489, 3251443597, 3642752916, 2556257527,
+      3496860192, 2545435032, 2061310639, 2175886401, 1052767334, 4110667439, 2645005036, 3590613841
     ]
 Results:
   - Result: GroupHash

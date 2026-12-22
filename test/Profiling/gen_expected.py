@@ -46,7 +46,7 @@ def wrap_sum(values, axis=None):
 
 
 def matrix_multiply():
-    n, block = 1024, 64
+    n, block = 1536, 64
     i = np.arange(n, dtype=np.int64)
     a = ((i[:, None] * 7 + i[None, :] * 13 + 3) % 17) - 8  # A[row][k]
     b = ((i[:, None] * 11 + i[None, :] * 5 + 1) % 19) - 9  # B[k][col]
@@ -73,7 +73,7 @@ def prefix_scan():
 
 def tiled_light_culling():
     width, height, tile, group_tiles = 1920, 1088, 16, 4
-    lights, max_per_tile = 4096, 256
+    lights, max_per_tile = 32768, 256
     tiles_x, tiles_y = width // tile, height // tile
     groups_x = tiles_x // group_tiles
 
@@ -92,20 +92,27 @@ def tiled_light_culling():
     r = (np.uint64(8) + (h3 & np.uint64(63))).astype(np.int64)
     cz = ((h3 >> np.uint64(8)) % np.uint64(1024)).astype(np.int64)
 
-    t = np.arange(tiles_x * tiles_y)
-    x0 = (t % tiles_x) * tile
-    y0 = (t // tiles_x) * tile
-    dx = np.maximum(np.maximum(x0[:, None] - cx[None, :], 0), cx[None, :] - (x0[:, None] + tile - 1))
-    dy = np.maximum(np.maximum(y0[:, None] - cy[None, :], 0), cy[None, :] - (y0[:, None] + tile - 1))
-    overlaps = ((dx * dx + dy * dy <= r * r)
-                & (cz + r >= tmin[:, None]) & (cz - r <= tmax[:, None]))
+    def cull(t):
+        """Light counts and checksum terms of the tiles t."""
+        x0 = (t % tiles_x) * tile
+        y0 = (t // tiles_x) * tile
+        dx = np.maximum(np.maximum(x0[:, None] - cx[None, :], 0), cx[None, :] - (x0[:, None] + tile - 1))
+        dy = np.maximum(np.maximum(y0[:, None] - cy[None, :], 0), cy[None, :] - (y0[:, None] + tile - 1))
+        overlaps = ((dx * dx + dy * dy <= r * r)
+                    & (cz + r >= tmin[t, None]) & (cz - r <= tmax[t, None]))
+        counts = overlaps.sum(axis=1)
+        position = np.cumsum(overlaps, axis=1) * overlaps  # 1-based slot in the list
+        key = (t[:, None].astype(np.uint64) * np.uint64(lights) + li[None, :]) & M32
+        terms = wrap_sum((hash32(key) * position.astype(np.uint64)) & M32, axis=1)
+        terms = (terms + ((counts.astype(np.uint64) * hash32(t.astype(np.uint64) ^ np.uint64(0x9E3779B9))) & M32)) & M32
+        return counts, terms
 
-    counts = overlaps.sum(axis=1)
+    # In chunks of tiles, since each needs a tiles x lights table.
+    t = np.arange(tiles_x * tiles_y)
+    chunks = [cull(t[i:i + 256]) for i in range(0, len(t), 256)]
+    counts = np.concatenate([c for c, _ in chunks])
+    tile_terms = np.concatenate([terms for _, terms in chunks])
     assert counts.max() <= max_per_tile, "a tile's light list would overflow"
-    position = np.cumsum(overlaps, axis=1) * overlaps  # 1-based slot in the list
-    key = (t[:, None].astype(np.uint64) * np.uint64(lights) + li[None, :]) & M32
-    tile_terms = wrap_sum((hash32(key) * position.astype(np.uint64)) & M32, axis=1)
-    tile_terms = (tile_terms + ((counts.astype(np.uint64) * hash32(t.astype(np.uint64) ^ np.uint64(0x9E3779B9))) & M32)) & M32
 
     group = (t // tiles_x // group_tiles) * groups_x + (t % tiles_x) // group_tiles
     result = np.zeros(groups_x * (tiles_y // group_tiles), dtype=np.uint64)
@@ -115,7 +122,8 @@ def tiled_light_culling():
     return {"ExpectedGroupHash": result & M32}
 
 
-CONV_BATCH, CONV_SIZE, CONV_CHANNELS, CONV_TILE = 4, 56, 64, 8
+CONV_SIZE, CONV_CHANNELS, CONV_TILE = 56, 64, 8
+INT8_BATCH, FP16_BATCH = 48, 24  # images in each test
 WEIGHT_SALT = np.uint64(0x9E3779B9)
 
 
@@ -131,11 +139,11 @@ def unpack_nibbles(packed):
     return b.astype(np.int64) - 8
 
 
-def convolution(unpack):
+def convolution(unpack, batch):
     """Exact 3x3, padding 1 convolution sums, shape (batch, y, x, out channel)."""
     packs = CONV_CHANNELS // 4
-    inputs = np.arange(CONV_BATCH * CONV_SIZE * CONV_SIZE * packs, dtype=np.uint64)
-    x = unpack(hash32(inputs)).reshape(CONV_BATCH, CONV_SIZE, CONV_SIZE, CONV_CHANNELS)
+    inputs = np.arange(batch * CONV_SIZE * CONV_SIZE * packs, dtype=np.uint64)
+    x = unpack(hash32(inputs)).reshape(batch, CONV_SIZE, CONV_SIZE, CONV_CHANNELS)
     weights = np.arange(CONV_CHANNELS * 9 * packs, dtype=np.uint64)
     w = unpack(hash32(weights + WEIGHT_SALT)).reshape(CONV_CHANNELS, 3, 3, CONV_CHANNELS)
     padded = np.pad(x, ((0, 0), (1, 1), (1, 1), (0, 0)))
@@ -143,18 +151,19 @@ def convolution(unpack):
                         for ky in range(3) for kx in range(3)], axis=3)
     columns = columns.reshape(-1, 9 * CONV_CHANNELS).astype(np.float64)
     acc = columns @ w.reshape(CONV_CHANNELS, -1).T.astype(np.float64)  # exact: < 2^53
-    return acc.astype(np.int64).reshape(CONV_BATCH, CONV_SIZE, CONV_SIZE, CONV_CHANNELS)
+    return acc.astype(np.int64).reshape(batch, CONV_SIZE, CONV_SIZE, CONV_CHANNELS)
 
 
 def conv_group_hash(terms):
     """Sum per-pixel checksum terms (batch, y, x, k) over each 8x8 tile."""
     t = CONV_SIZE // CONV_TILE
-    terms = terms.reshape(CONV_BATCH, t, CONV_TILE, t, CONV_TILE, -1)
-    return wrap_sum(terms.transpose(0, 1, 3, 2, 4, 5).reshape(CONV_BATCH * t * t, -1), axis=1)
+    batch = terms.shape[0]
+    terms = terms.reshape(batch, t, CONV_TILE, t, CONV_TILE, -1)
+    return wrap_sum(terms.transpose(0, 1, 3, 2, 4, 5).reshape(batch * t * t, -1), axis=1)
 
 
 def convolution_int8():
-    acc = convolution(unpack_int8)
+    acc = convolution(unpack_int8, INT8_BATCH)
     q = np.clip((acc * 3) >> 13, 0, 127).astype(np.uint64)
     packed = (q.reshape(*q.shape[:3], -1, 4) << (np.uint64(8) * np.arange(4, dtype=np.uint64))).sum(axis=-1)
     index = np.arange(packed.size, dtype=np.uint64).reshape(packed.shape)
@@ -162,7 +171,7 @@ def convolution_int8():
 
 
 def convolution_fp16():
-    acc = convolution(unpack_nibbles)
+    acc = convolution(unpack_nibbles, FP16_BATCH)
     v = (np.clip(acc, 0, 2047) / 64.0).astype(np.float16)
     assert np.array_equal(v.astype(np.float64), np.clip(acc, 0, 2047) / 64.0)
     bits = v.view(np.uint16).astype(np.uint64).reshape(*v.shape[:3], -1, 2)
@@ -189,7 +198,7 @@ def rotr(x, n):
 def sha256():
     import hashlib
     import struct
-    groups, threads, nonces = 256, 64, 64
+    groups, threads, nonces = 256, 64, 768
     fixed = [h32(i) for i in range(4, 13)]
     hits = np.zeros(groups, dtype=np.uint64)
     check = np.zeros(groups, dtype=np.uint64)
@@ -248,7 +257,7 @@ def x25519():
 
 
 def game_of_life():
-    boards, gens = 256, 512
+    boards, gens = 256, 6144
     seeds = np.arange(boards * 128, dtype=np.uint64)
     words = hash32(seeds).reshape(boards, 64, 2)
     bits = (words[..., None] >> np.arange(32, dtype=np.uint64)) & np.uint64(1)
@@ -264,7 +273,7 @@ def game_of_life():
 
 
 def edit_distance():
-    pairs, n = 512, 256
+    pairs, n = 2560, 256
     base = np.arange(pairs, dtype=np.uint64)[:, None] * np.uint64(2 * n)
     idx = np.arange(n, dtype=np.uint64)[None, :]
     a = (hash32(base + idx) & np.uint64(3)).astype(np.int64)
@@ -285,19 +294,25 @@ def edit_distance():
 
 
 def bitonic_sort():
-    groups, keys = 512, 2048
+    groups, keys, sets = 512, 2048, 12
     idx = np.arange(groups * keys, dtype=np.uint64).reshape(groups, keys)
     local = np.arange(keys, dtype=np.uint64)
-    k = (hash32(idx) & ~np.uint64(keys - 1) & M32) | local
-    k = np.sort(k, axis=1)
-    return {"ExpectedGroupHash": wrap_sum((k * hash32(idx + np.uint64(0x9E3779B9))) & M32, axis=1)}
+    total = np.zeros(groups, dtype=np.uint64)
+    for s in range(sets):
+        seed = np.uint64(s * groups * keys)
+        k = (hash32(seed + idx) & ~np.uint64(keys - 1) & M32) | local
+        k = np.sort(k, axis=1)
+        total += wrap_sum((k * hash32(seed + idx + np.uint64(0x9E3779B9))) & M32, axis=1)
+    return {"ExpectedGroupHash": total & M32}
 
 
 def software_rasterizer():
-    size, tile, sub, tris, max_list = 512, 32, 16, 2048, 256
+    size, tile, sub, batch, max_list = 512, 32, 16, 2048, 256
+    tris = 32 * batch
     depth = np.full((size, size), 1 << 32, dtype=np.int64)
     ids = np.zeros((size, size), dtype=np.int64)
-    per_tile = np.zeros((size // tile, size // tile), dtype=np.int64)
+    # Triangles in each tile's list, per batch.
+    per_tile = np.zeros((tris // batch, size // tile, size // tile), dtype=np.int64)
 
     def edge(a, b, px, py):
         return (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0])
@@ -326,7 +341,7 @@ def software_rasterizer():
         t0 = [max(0, -(-(lo[k] - sub // 2 - (tile - 1) * sub) // (tile * sub))) for k in (0, 1)]
         t1 = [min(size // tile - 1, (hi[k] - sub // 2) // (tile * sub)) for k in (0, 1)]
         if t0[0] <= t1[0] and t0[1] <= t1[1]:
-            per_tile[t0[1]:t1[1] + 1, t0[0]:t1[0] + 1] += 1
+            per_tile[t // batch, t0[1]:t1[1] + 1, t0[0]:t1[0] + 1] += 1
         x0, x1 = max(0, -(-(lo[0] - sub // 2) // sub)), min(size - 1, (hi[0] - sub // 2) // sub)
         y0, y1 = max(0, -(-(lo[1] - sub // 2) // sub)), min(size - 1, (hi[1] - sub // 2) // sub)
         if x0 > x1 or y0 > y1:
@@ -339,7 +354,7 @@ def software_rasterizer():
         region[win] = z
         ids[y0:y1 + 1, x0:x1 + 1][win] = t + 1
     assert per_tile.max() <= max_list, "a tile's triangle list would overflow"
-    print(f"  rasterizer: {per_tile.mean():.1f} triangles per tile on average, max {per_tile.max()}, "
+    print(f"  rasterizer: {per_tile.mean():.1f} triangles per tile and batch on average, max {per_tile.max()}, "
           f"{(ids > 0).mean():.0%} of pixels covered", file=sys.stderr)
     index = np.arange(size * size, dtype=np.uint64).reshape(size, size)
     terms = (ids.astype(np.uint64) * hash32(index)) & M32
@@ -375,19 +390,30 @@ def bc1_encode():
     img = bc_source_image(size)
     px = to_blocks(img)  # (256, 256, 16, 3)
     lo, hi = px.min(axis=2), px.max(axis=2)
-    inset = (hi - lo) >> 4
     def to565(c):
         return ((c[..., 0] >> 3) << 11) | ((c[..., 1] >> 2) << 5) | (c[..., 2] >> 3)
     def from565(c):
         r, g, b = c >> 11, (c >> 5) & 63, c & 31
         return np.stack([(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)], -1)
-    c0, c1 = to565(hi - inset), to565(lo + inset)
-    c0, c1 = np.maximum(c0, c1), np.minimum(c0, c1)
-    p0, p1 = from565(c0), from565(c1)
-    pal = np.stack([p0, p1, (2 * p0 + p1) // 3, (p0 + 2 * p1) // 3], axis=2)  # (n, n, 4, 3)
-    err = ((px[:, :, :, None, :] - pal[:, :, None, :, :]) ** 2).sum(-1)       # (n, n, 16, 4)
-    idx = np.argmin(err, axis=-1)                                             # first minimum
-    idx[c0 == c1] = 0
+    # Every pair of insets for the two endpoints; the first with the least error wins.
+    best = None
+    for k_hi in range(8):
+        for k_lo in range(8):
+            a, b = to565(hi - (((hi - lo) * k_hi) >> 5)), to565(lo + (((hi - lo) * k_lo) >> 5))
+            a, b = np.maximum(a, b), np.minimum(a, b)
+            p0, p1 = from565(a), from565(b)
+            pal = np.stack([p0, p1, (2 * p0 + p1) // 3, (p0 + 2 * p1) // 3], axis=2)  # (n, n, 4, 3)
+            err = ((px[:, :, :, None, :] - pal[:, :, None, :, :]) ** 2).sum(-1)       # (n, n, 16, 4)
+            total = err.min(-1).sum(-1)
+            if best is None:
+                best = [total, a, b, np.argmin(err, axis=-1)]  # first minimum
+                continue
+            better = total < best[0]
+            best[0] = np.where(better, total, best[0])
+            best[1] = np.where(better, a, best[1])
+            best[2] = np.where(better, b, best[2])
+            best[3] = np.where(better[..., None], np.argmin(err, axis=-1), best[3])
+    _, c0, c1, idx = best
     indices = (idx.astype(np.uint64) << (2 * np.arange(16, dtype=np.uint64))).sum(-1)
     words = np.stack([(c0 | (c1 << 16)).astype(np.uint64), indices], -1)       # (n, n, 2)
     n = size // 4
@@ -604,7 +630,7 @@ def bc7_encode():
 
 
 def compute_skinning():
-    verts, bones, threads = 65536, 64, 256
+    verts, bones, threads, characters = 65536, 64, 256, 64
     rng = np.random.default_rng(1)
     # Bone palette: rotations of up to 60 degrees about random axes, small
     # translations, stored as float32 3x4 matrices.
@@ -631,22 +657,26 @@ def compute_skinning():
     weight = np.stack([(hash32(v * np.uint64(4) + np.uint64(0x9E3779B9 + k)) & np.uint64(255)).astype(np.float64) + 1
                        for k in range(4)], -1)
     weight /= weight.sum(1, keepdims=True)
-    m = (weight[:, :, None, None] * palette.astype(np.float64)[bone]).sum(1)  # (verts, 3, 4)
-    out_pos = np.einsum("vij,vj->vi", m[:, :, :3], pos) + m[:, :, 3]
-    out_n = np.einsum("vij,vj->vi", m[:, :, :3], normal)
-    out_n /= np.linalg.norm(out_n, axis=1, keepdims=True)
-    out_t = np.einsum("vij,vj->vi", m[:, :, :3], tangent)
-    out_t /= np.linalg.norm(out_t, axis=1, keepdims=True)
-    stats = np.stack([
-        np.concatenate([out_pos, (out_pos ** 2).sum(1, keepdims=True)], 1),
-        np.concatenate([out_n, (out_n * out_t).sum(1, keepdims=True)], 1),
-        np.concatenate([out_t, hand[:, None]], 1)], 1)  # (verts, 3, 4)
-    means = stats.reshape(verts // threads, threads, 3, 4).mean(1)
+    # Each character poses bone b with the palette's bone (b + c) % bones, and
+    # stands at its own spot on an 8x8 grid.
+    stats = np.zeros((verts, 3, 4))
+    for c in range(characters):
+        m = (weight[:, :, None, None] * palette.astype(np.float64)[(bone + c) % bones]).sum(1)  # (verts, 3, 4)
+        out_pos = np.einsum("vij,vj->vi", m[:, :, :3], pos) + m[:, :, 3] + np.array([c % 8, 0, c // 8]) * 0.25
+        out_n = np.einsum("vij,vj->vi", m[:, :, :3], normal)
+        out_n /= np.linalg.norm(out_n, axis=1, keepdims=True)
+        out_t = np.einsum("vij,vj->vi", m[:, :, :3], tangent)
+        out_t /= np.linalg.norm(out_t, axis=1, keepdims=True)
+        stats += np.stack([
+            np.concatenate([out_pos, (out_pos ** 2).sum(1, keepdims=True)], 1),
+            np.concatenate([out_n, (out_n * out_t).sum(1, keepdims=True)], 1),
+            np.concatenate([out_t, hand[:, None]], 1)], 1)  # (verts, 3, 4)
+    means = (stats / characters).reshape(verts // threads, threads, 3, 4).mean(1)
     return {"Palette": palette.reshape(-1), "ExpectedGroupStats": means.reshape(-1)}
 
 
 def nbody():
-    n, threads, soft2, dt = 16384, 256, 0.01, 0.01
+    n, threads, soft2, dt = 32768, 256, 0.01, 0.01
     b = np.arange(n, dtype=np.uint64)
     h0, h1, h2 = (hash32(b * np.uint64(3) + np.uint64(k)) for k in range(3))
     un = lambda x: (x & np.uint64(0xFFFF)).astype(np.float64) / 65536.0
@@ -671,7 +701,7 @@ def mandelbrot_double_single():
     """The shader's double-single arithmetic, in numpy float32 (which never
     fuses or reassociates)."""
     f = np.float32
-    size, group, iters = 128, 16, 4096
+    size, group, iters = 512, 16, 4096
 
     def two_sum(a, b):
         s = a + b
@@ -730,7 +760,7 @@ def mandelbrot_double_single():
 
 
 def ray_march_sdf():
-    size, group = 128, 16
+    size, group, sub = 256, 16, 5
 
     def length(v):
         return np.sqrt((v * v).sum(-1))
@@ -786,41 +816,50 @@ def ray_march_sdf():
     forward = normalize(np.array([0.0, -0.2, 0.0]) - origin)
     right = normalize(np.cross([0.0, 1.0, 0.0], forward))
     up = np.cross(forward, right)
-    y, x = np.mgrid[0:size, 0:size].astype(float)
-    u = (x + 0.5) / size * 2 - 1
-    v = -((y + 0.5) / size * 2 - 1)
-    rd = normalize(forward * 1.5 + right * u[..., None] + up * v[..., None]).reshape(-1, 3)
-    n_px = len(rd)
-    t = np.zeros(n_px)
-    hit = np.zeros(n_px, bool)
-    active = np.ones(n_px, bool)
-    for _ in range(128):
-        d = scene(origin + rd * t[:, None])
-        newly = active & (d < 0.001 * t + 0.0001)
-        hit |= newly
-        active &= ~newly
-        t = np.where(active, t + d, t)
-        active &= ~(t > 20.0)
-    sky = lambda d: np.array([0.7, 0.8, 1.0]) + (np.array([0.3, 0.5, 0.9]) - [0.7, 0.8, 1.0]) * np.clip(d[:, 1:2] * 2, 0, 1)
-    color = sky(rd)
-    hp = origin + rd[hit] * t[hit, None]
-    nrm = normal(hp)
-    light = normalize(np.array([0.6, 0.8, -0.4]))
-    albedo = 0.5 + 0.5 * nrm
-    diffuse = np.clip((nrm * light).sum(-1), 0, 1) * soft_shadow(hp + nrm * 0.002, light)
-    ambient = 0.3 * (0.5 + 0.5 * nrm[:, 1]) * ambient_occlusion(hp, nrm)
-    lit = albedo * (diffuse[:, None] * [1.0, 0.9, 0.8] + ambient[:, None] * [0.4, 0.5, 0.7])
-    fog = 1.0 - np.exp(-0.002 * t[hit] ** 2)
-    color[hit] = lit + (color[hit] - lit) * fog[:, None]
-    out = np.concatenate([np.sqrt(np.clip(color, 0, 1)), np.where(hit, np.minimum(t / 20.0, 1.0), 1.0)[:, None]], 1)
+
+    def render(ox, oy):
+        """Every pixel's colour from the ray at offset (ox, oy) within it."""
+        y, x = np.mgrid[0:size, 0:size].astype(float)
+        u = (x + ox) / size * 2 - 1
+        v = -((y + oy) / size * 2 - 1)
+        rd = normalize(forward * 1.5 + right * u[..., None] + up * v[..., None]).reshape(-1, 3)
+        n_px = len(rd)
+        t = np.zeros(n_px)
+        hit = np.zeros(n_px, bool)
+        active = np.ones(n_px, bool)
+        for _ in range(128):
+            d = scene(origin + rd * t[:, None])
+            newly = active & (d < 0.001 * t + 0.0001)
+            hit |= newly
+            active &= ~newly
+            t = np.where(active, t + d, t)
+            active &= ~(t > 20.0)
+        sky = lambda d: np.array([0.7, 0.8, 1.0]) + (np.array([0.3, 0.5, 0.9]) - [0.7, 0.8, 1.0]) * np.clip(d[:, 1:2] * 2, 0, 1)
+        color = sky(rd)
+        hp = origin + rd[hit] * t[hit, None]
+        nrm = normal(hp)
+        light = normalize(np.array([0.6, 0.8, -0.4]))
+        albedo = 0.5 + 0.5 * nrm
+        diffuse = np.clip((nrm * light).sum(-1), 0, 1) * soft_shadow(hp + nrm * 0.002, light)
+        ambient = 0.3 * (0.5 + 0.5 * nrm[:, 1]) * ambient_occlusion(hp, nrm)
+        lit = albedo * (diffuse[:, None] * [1.0, 0.9, 0.8] + ambient[:, None] * [0.4, 0.5, 0.7])
+        fog = 1.0 - np.exp(-0.002 * t[hit] ** 2)
+        color[hit] = lit + (color[hit] - lit) * fog[:, None]
+        out = np.concatenate([np.sqrt(np.clip(color, 0, 1)), np.where(hit, np.minimum(t / 20.0, 1.0), 1.0)[:, None]], 1)
+        return out, hit.mean()
+
+    # The mean of a sub x sub grid of rays in each pixel.
+    samples = [render((sx + 0.5) / sub, (sy + 0.5) / sub) for sy in range(sub) for sx in range(sub)]
+    out = sum(o for o, _ in samples) / len(samples)
+    hits = sum(h for _, h in samples) / len(samples)
     g = size // group
     means = out.reshape(g, group, g, group, 4).transpose(0, 2, 1, 3, 4).reshape(g * g, -1, 4).mean(1)
-    print(f"  SDF: {hit.mean():.0%} of rays hit", file=sys.stderr)
+    print(f"  SDF: {hits:.0%} of rays hit", file=sys.stderr)
     return {"ExpectedGroupMean": means.reshape(-1)}
 
 
 def path_tracer():
-    size, group, spp, bounces = 64, 8, 64, 4
+    size, group, spp, bounces = 256, 8, 256, 4
     spheres = np.array([[0.0, 0.0, -1.0, 0.5], [-1.05, 0.0, -1.2, 0.5], [1.05, 0.0, -1.2, 0.5], [0.0, 1.6, -1.4, 0.5]])
     materials = np.array([[0.7, 0.3, 0.3, 0.0], [0.8, 0.8, 0.8, 0.3], [0.8, 0.6, 0.2, 0.0], [4.0, 4.0, 3.5, 0.0]])
     kinds = np.array([0, 1, 1, 2, 0])  # index 4 is the ground plane
@@ -829,73 +868,80 @@ def path_tracer():
     def normalize(v):
         return v / np.sqrt((v * v).sum(-1, keepdims=True))
 
-    pixel = np.repeat(np.arange(size * size, dtype=np.uint64), spp)
-    sample = np.tile(np.arange(spp, dtype=np.uint64), size * size)
-    base = (pixel * np.uint64(spp) + sample) * np.uint64(64)
-    rnd = lambda k: (hash32(base + np.uint64(k)) >> np.uint64(8)).astype(np.float64) / 16777216.0
-    px, py = (pixel % np.uint64(size)).astype(float), (pixel // np.uint64(size)).astype(float)
-    eye = np.array([0.0, 0.3, 1.5])
-    fwd = normalize(np.array([0.0, 0.1, -1.2]) - eye)
-    right = normalize(np.cross(fwd, [0.0, 1.0, 0.0]))
-    up = np.cross(right, fwd)
-    u = (px + rnd(0)) / size * 2 - 1
-    v = -((py + rnd(1)) / size * 2 - 1)
-    n_paths = len(base)
-    origin = np.broadcast_to(eye, (n_paths, 3)).copy()
-    d = normalize(fwd * 1.2 + right * u[:, None] + up * v[:, None])
-    throughput = np.ones((n_paths, 3))
-    radiance = np.zeros((n_paths, 3))
-    alive = np.ones(n_paths, bool)
-    for bounce in range(bounces):
-        best = np.full(n_paths, 1e30)
-        hit_id = np.full(n_paths, -1)
-        normal = np.zeros((n_paths, 3))
-        for i, sp in enumerate(spheres):
-            oc = origin - sp[:3]
-            b = (oc * d).sum(1)
-            c = (oc * oc).sum(1) - sp[3] ** 2
-            disc = b * b - c
-            root = np.sqrt(np.maximum(disc, 0))
-            t = -b - root
-            t = np.where(t < 0.001, -b + root, t)
-            ok = (disc > 0) & (t > 0.001) & (t < best)
-            best = np.where(ok, t, best)
-            hit_id = np.where(ok, i, hit_id)
-            normal = np.where(ok[:, None], (origin + d * t[:, None] - sp[:3]) / sp[3], normal)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            tp = (-0.5 - origin[:, 1]) / d[:, 1]
-        ok = (d[:, 1] < 0) & (tp > 0.001) & (tp < best)
-        best = np.where(ok, tp, best)
-        hit_id = np.where(ok, 4, hit_id)
-        normal = np.where(ok[:, None], [0.0, 1.0, 0.0], normal)
+    def trace(pixels):
+        """Tone-mapped colour of each pixel: the mean over its paths."""
+        pixel = np.repeat(pixels, spp)
+        sample = np.tile(np.arange(spp, dtype=np.uint64), len(pixels))
+        base = (pixel * np.uint64(spp) + sample) * np.uint64(64)
+        rnd = lambda k: (hash32(base + np.uint64(k)) >> np.uint64(8)).astype(np.float64) / 16777216.0
+        px, py = (pixel % np.uint64(size)).astype(float), (pixel // np.uint64(size)).astype(float)
+        eye = np.array([0.0, 0.3, 1.5])
+        fwd = normalize(np.array([0.0, 0.1, -1.2]) - eye)
+        right = normalize(np.cross(fwd, [0.0, 1.0, 0.0]))
+        up = np.cross(right, fwd)
+        u = (px + rnd(0)) / size * 2 - 1
+        v = -((py + rnd(1)) / size * 2 - 1)
+        n_paths = len(base)
+        origin = np.broadcast_to(eye, (n_paths, 3)).copy()
+        d = normalize(fwd * 1.2 + right * u[:, None] + up * v[:, None])
+        throughput = np.ones((n_paths, 3))
+        radiance = np.zeros((n_paths, 3))
+        alive = np.ones(n_paths, bool)
+        for bounce in range(bounces):
+            best = np.full(n_paths, 1e30)
+            hit_id = np.full(n_paths, -1)
+            normal = np.zeros((n_paths, 3))
+            for i, sp in enumerate(spheres):
+                oc = origin - sp[:3]
+                b = (oc * d).sum(1)
+                c = (oc * oc).sum(1) - sp[3] ** 2
+                disc = b * b - c
+                root = np.sqrt(np.maximum(disc, 0))
+                t = -b - root
+                t = np.where(t < 0.001, -b + root, t)
+                ok = (disc > 0) & (t > 0.001) & (t < best)
+                best = np.where(ok, t, best)
+                hit_id = np.where(ok, i, hit_id)
+                normal = np.where(ok[:, None], (origin + d * t[:, None] - sp[:3]) / sp[3], normal)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                tp = (-0.5 - origin[:, 1]) / d[:, 1]
+            ok = (d[:, 1] < 0) & (tp > 0.001) & (tp < best)
+            best = np.where(ok, tp, best)
+            hit_id = np.where(ok, 4, hit_id)
+            normal = np.where(ok[:, None], [0.0, 1.0, 0.0], normal)
 
-        miss = alive & (hit_id < 0)
-        sky = (np.array([1.0, 1.0, 1.0]) + (np.array([0.5, 0.7, 1.0]) - 1.0) * (0.5 * (d[:, 1:2] + 1.0))) * 0.5
-        radiance = np.where(miss[:, None], radiance + throughput * sky, radiance)
-        alive &= ~miss
-        kind = kinds[np.maximum(hit_id, 0)]
-        mat = mats[np.maximum(hit_id, 0)]
-        light = alive & (kind == 2)
-        radiance = np.where(light[:, None], radiance + throughput * mat[:, :3], radiance)
-        alive &= ~light
+            miss = alive & (hit_id < 0)
+            sky = (np.array([1.0, 1.0, 1.0]) + (np.array([0.5, 0.7, 1.0]) - 1.0) * (0.5 * (d[:, 1:2] + 1.0))) * 0.5
+            radiance = np.where(miss[:, None], radiance + throughput * sky, radiance)
+            alive &= ~miss
+            kind = kinds[np.maximum(hit_id, 0)]
+            mat = mats[np.maximum(hit_id, 0)]
+            light = alive & (kind == 2)
+            radiance = np.where(light[:, None], radiance + throughput * mat[:, :3], radiance)
+            alive &= ~light
 
-        zz = 1.0 - 2.0 * rnd(2 + bounce * 2)
-        rr = np.sqrt(np.maximum(0.0, 1.0 - zz * zz))
-        phi = 2.0 * np.pi * rnd(3 + bounce * 2)
-        unit = np.stack([rr * np.cos(phi), rr * np.sin(phi), zz], 1)
-        new_origin = origin + d * best[:, None] + normal * 0.001
-        scatter = normal + unit
-        diffuse_dir = np.where(((scatter * scatter).sum(1) > 1e-8)[:, None], normalize(scatter), normal)
-        refl = d - 2 * (d * normal).sum(1, keepdims=True) * normal + mat[:, 3:4] * unit
-        absorbed = alive & (kind == 1) & ((refl * normal).sum(1) <= 0)
-        alive &= ~absorbed
-        with np.errstate(divide="ignore", invalid="ignore"):
-            new_dir = np.where((kind == 0)[:, None], diffuse_dir, normalize(refl))
-        origin = np.where(alive[:, None], new_origin, origin)
-        d = np.where(alive[:, None], new_dir, d)
-        throughput = np.where(alive[:, None], throughput * mat[:, :3], throughput)
-    tone = radiance / (1.0 + radiance)
-    color = tone.reshape(size * size, spp, 3).mean(1).reshape(size, size, 3)
+            zz = 1.0 - 2.0 * rnd(2 + bounce * 2)
+            rr = np.sqrt(np.maximum(0.0, 1.0 - zz * zz))
+            phi = 2.0 * np.pi * rnd(3 + bounce * 2)
+            unit = np.stack([rr * np.cos(phi), rr * np.sin(phi), zz], 1)
+            new_origin = origin + d * best[:, None] + normal * 0.001
+            scatter = normal + unit
+            diffuse_dir = np.where(((scatter * scatter).sum(1) > 1e-8)[:, None], normalize(scatter), normal)
+            refl = d - 2 * (d * normal).sum(1, keepdims=True) * normal + mat[:, 3:4] * unit
+            absorbed = alive & (kind == 1) & ((refl * normal).sum(1) <= 0)
+            alive &= ~absorbed
+            with np.errstate(divide="ignore", invalid="ignore"):
+                new_dir = np.where((kind == 0)[:, None], diffuse_dir, normalize(refl))
+            origin = np.where(alive[:, None], new_origin, origin)
+            d = np.where(alive[:, None], new_dir, d)
+            throughput = np.where(alive[:, None], throughput * mat[:, :3], throughput)
+        tone = radiance / (1.0 + radiance)
+        return tone.reshape(len(pixels), spp, 3).mean(1)
+
+    # In chunks, since every path's state is held at once.
+    color = np.concatenate([
+        trace(np.arange(first, min(first + 4096, size * size), dtype=np.uint64))
+        for first in range(0, size * size, 4096)]).reshape(size, size, 3)
     out = np.concatenate([color, np.ones((size, size, 1))], -1)
     g = size // group
     means = out.reshape(g, group, g, group, 4).transpose(0, 2, 1, 3, 4).reshape(g * g, -1, 4).mean(1)

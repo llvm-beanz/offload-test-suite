@@ -3,10 +3,12 @@
 // Profiling workload: batched 1024-point complex FFTs, as used for ocean
 // surface simulation, convolution and audio processing.
 //
-// Each of the 1,024 thread groups transforms one row with a radix-4 Stockham
-// FFT (5 stages, one radix-4 butterfly per thread per stage), ping-ponging
-// between two halves of a groupshared buffer. It writes the spectrum out,
-// then runs the inverse FFT on it in the same group.
+// Each of the 1,024 thread groups transforms 16 rows in turn (16,384 rows in
+// all) with a radix-4 Stockham FFT (5 stages, one radix-4 butterfly per
+// thread per stage), ping-ponging between two halves of a groupshared buffer,
+// then runs the inverse FFT on each spectrum in the same group. Only each
+// group's first spectrum is written out, which keeps the buffers to 1,024
+// rows.
 //
 // Each row's input is a sum of 4 cosines with per-row frequencies,
 // amplitudes and phases, so its exact spectrum is known: 8 nonzero bins.
@@ -18,12 +20,13 @@
 //   - the inverse FFT reproduces the input within 0.001 (inputs are at
 //     most 4).
 // Each group writes how many values failed (expected 0) and how many
-// spectral peaks it found (expected 8).
+// spectral peaks it found (expected 8 per row, so 128).
 
 #define N 1024
 #define THREADS (N / 4)
 #define STAGES 5 // 4^5 = N
 #define TONES 4
+#define ROWS_PER_GROUP 16
 #define PI 3.14159265358979
 
 [[vk::binding(0)]] StructuredBuffer<float2> In : register(t0);
@@ -138,44 +141,50 @@ uint FFT(uint T, float Dir, uint Src) {
 
 [numthreads(THREADS, 1, 1)]
 void main(uint3 GroupID : SV_GroupID, uint GIndex : SV_GroupIndex) {
-  const uint Row = GroupID.x;
   const uint T = GIndex;
-
-  [unroll] for (uint R = 0; R < 4; ++R) {
-    uint I = T + R * THREADS;
-    float2 X = In[Row * N + I] + float2(Signal(Row, I), 0);
-    Re[I] = X.x;
-    Im[I] = X.y;
-  }
-  GroupMemoryBarrierWithGroupSync();
-
   uint Errs = 0;
   uint Found = 0;
 
-  // Forward transform; write and check the spectrum.
-  const uint Freq = FFT(T, -1.0, 0);
-  [unroll] for (uint R = 0; R < 4; ++R) {
-    uint K = T + R * THREADS;
-    float2 X = float2(Re[Freq + K], Im[Freq + K]);
-    Spectrum[Row * N + K] = X;
-    float2 E = ExactBin(Row, K);
-    bool Close = length(X - E) <= 0.25;
-    if (!Close)
-      ++Errs;
-    else if (length(E) > 1.0)
-      ++Found;
-  }
+  for (uint R2 = 0; R2 < ROWS_PER_GROUP; ++R2) {
+    const uint Row = GroupID.x * ROWS_PER_GROUP + R2;
 
-  // Inverse transform of the spectrum, in place in the other half; check
-  // that it reproduces the input. The check above only reads the spectrum's
-  // half, so no barrier is needed before overwriting the other one.
-  const uint Time = FFT(T, 1.0, Freq);
-  [unroll] for (uint R = 0; R < 4; ++R) {
-    uint I = T + R * THREADS;
-    float2 X = float2(Re[Time + I], Im[Time + I]) / N;
-    float2 Expected = In[Row * N + I] + float2(Signal(Row, I), 0);
-    if (abs(X.x - Expected.x) > 0.001 || abs(X.y - Expected.y) > 0.001)
-      ++Errs;
+    [unroll] for (uint R = 0; R < 4; ++R) {
+      uint I = T + R * THREADS;
+      float2 X = In[GroupID.x * N + I] + float2(Signal(Row, I), 0);
+      Re[I] = X.x;
+      Im[I] = X.y;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Forward transform; write and check the spectrum.
+    const uint Freq = FFT(T, -1.0, 0);
+    [unroll] for (uint R = 0; R < 4; ++R) {
+      uint K = T + R * THREADS;
+      float2 X = float2(Re[Freq + K], Im[Freq + K]);
+      if (R2 == 0)
+        Spectrum[GroupID.x * N + K] = X;
+      float2 E = ExactBin(Row, K);
+      bool Close = length(X - E) <= 0.25;
+      if (!Close)
+        ++Errs;
+      else if (length(E) > 1.0)
+        ++Found;
+    }
+
+    // Inverse transform of the spectrum, in place in the other half; check
+    // that it reproduces the input. The check above only reads the spectrum's
+    // half, so no barrier is needed before overwriting the other one.
+    const uint Time = FFT(T, 1.0, Freq);
+    [unroll] for (uint R = 0; R < 4; ++R) {
+      uint I = T + R * THREADS;
+      float2 X = float2(Re[Time + I], Im[Time + I]) / N;
+      float2 Expected = In[GroupID.x * N + I] + float2(Signal(Row, I), 0);
+      if (abs(X.x - Expected.x) > 0.001 || abs(X.y - Expected.y) > 0.001)
+        ++Errs;
+    }
+
+    // The next row overwrites the buffer only once everyone has read it.
+    GroupMemoryBarrierWithGroupSync();
   }
 
   ErrorCount[T] = Errs;
@@ -189,8 +198,8 @@ void main(uint3 GroupID : SV_GroupID, uint GIndex : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
   }
   if (T == 0) {
-    Errors[Row] = ErrorCount[0];
-    Peaks[Row] = PeakCount[0];
+    Errors[GroupID.x] = ErrorCount[0];
+    Peaks[GroupID.x] = PeakCount[0];
   }
 }
 
@@ -212,7 +221,7 @@ Buffers:
     FillSize: 8388608
   - Name: Errors
     Format: UInt32
-    FillSize: 4096 # 1024 rows
+    FillSize: 4096 # 1024 groups
   - Name: Peaks
     Format: UInt32
     FillSize: 4096
@@ -223,7 +232,7 @@ Buffers:
   - Name: ExpectedPeaks
     Format: UInt32
     FillSize: 4096
-    FillValue: 8
+    FillValue: 128
 Results:
   - Result: Errors
     Rule: BufferExact
