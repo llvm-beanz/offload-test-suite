@@ -1,0 +1,228 @@
+#--- source.hlsl
+
+// Profiling workload: a recursive (IIR) smoothing filter down the columns of
+// an image, the building block of recursive Gaussian blurs and of
+// exponential smoothing in audio and signal processing.
+//
+// Each thread filters one column of a 4096x1024 single-channel image: a
+// forward pass, Out[y] = A * In[y] + (1 - A) * Out[y - 1], then the same
+// backwards, repeated 4 times. Each output depends on the one before it, so
+// every column is a long serial chain and the image is filtered in place.
+//
+// This test comes in two versions that differ only in OPTIMIZED:
+//   - RecursiveFilter.naive.test (OPTIMIZED 0) reads the previous output
+//     back from the image (Out[I - WIDTH]) right after storing it, as the
+//     formula is usually written. Avoiding that round trip needs the
+//     compiler to forward the previous iteration's store to this load.
+//   - RecursiveFilter.optimized.test (OPTIMIZED 1) carries the previous
+//     output in a register.
+// Comparing the two shows how much of the hand optimization each compiler
+// finds by itself. Keep the two files identical apart from that line;
+// gen_expected.py --check enforces it.
+//
+// The image starts zero-filled, and noise from Hash(pixel) is added as the
+// first pass reads it. Each group of 64 columns writes the mean value, the
+// mean square and the mean squared difference between rows (which shows how
+// strongly it was smoothed), compared within 1e-5 against gen_expected.py's
+// float64 numpy version.
+
+#define OPTIMIZED 0
+
+#define WIDTH 4096
+#define HEIGHT 1024
+#define THREADS 64
+#define PASSES 4
+#define A 0.25
+
+[[vk::binding(0)]] RWStructuredBuffer<float> Image : register(u0);
+[[vk::binding(1)]] RWStructuredBuffer<float4> GroupStats : register(u1);
+
+groupshared float4 Partial[THREADS];
+
+uint Hash(uint X) {
+  X ^= X >> 16;
+  X *= 0x7feb352du;
+  X ^= X >> 15;
+  X *= 0x846ca68bu;
+  X ^= X >> 16;
+  return X;
+}
+
+// The first pass's input: the image plus noise from 0 to 1.
+float Source(uint I, uint Pass) {
+  return Pass == 0 ? Image[I] + float(Hash(I) & 255) / 255.0 : Image[I];
+}
+
+[numthreads(THREADS, 1, 1)]
+void main(uint3 DTID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID,
+          uint GIndex : SV_GroupIndex) {
+  const uint X = DTID.x;
+
+  for (uint Pass = 0; Pass < PASSES; ++Pass) {
+    // Forward, top to bottom. The first row has nothing before it.
+#if OPTIMIZED
+    float Prev = Source(X, Pass);
+    Image[X] = Prev;
+    for (uint Y = 1; Y < HEIGHT; ++Y) {
+      const uint I = Y * WIDTH + X;
+      Prev = A * Source(I, Pass) + (1.0 - A) * Prev;
+      Image[I] = Prev;
+    }
+#else
+    Image[X] = Source(X, Pass);
+    for (uint Y = 1; Y < HEIGHT; ++Y) {
+      const uint I = Y * WIDTH + X;
+      Image[I] = A * Source(I, Pass) + (1.0 - A) * Image[I - WIDTH];
+    }
+#endif
+
+    // Backward, bottom to top. The last row is already final.
+#if OPTIMIZED
+    for (uint Y2 = HEIGHT - 1; Y2-- > 0;) {
+      const uint I = Y2 * WIDTH + X;
+      Prev = A * Image[I] + (1.0 - A) * Prev;
+      Image[I] = Prev;
+    }
+#else
+    for (uint Y2 = HEIGHT - 1; Y2-- > 0;) {
+      const uint I = Y2 * WIDTH + X;
+      Image[I] = A * Image[I] + (1.0 - A) * Image[I + WIDTH];
+    }
+#endif
+  }
+
+  // Statistics over the column; the same in both versions. A single reduction,
+  // since several in a row currently make Clang's SPIR-V output fail spirv-val
+  // ("OpSelectionMerge must immediately precede either an OpBranchConditional
+  // or OpSwitch").
+  float Above = Image[X];
+  float4 Sum = 0;
+  for (uint Y = 0; Y < HEIGHT; ++Y) {
+    const float V = Image[Y * WIDTH + X];
+    const float D = V - Above;
+    Sum += float4(V, V * V, D * D, 0.0);
+    Above = V;
+  }
+  Partial[GIndex] = Sum / HEIGHT;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride)
+      Partial[GIndex] += Partial[GIndex + Stride];
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (GIndex == 0)
+    GroupStats[GroupID.x] = Partial[0] / THREADS;
+}
+
+//--- pipeline.yaml
+---
+Shaders:
+  - Stage: Compute
+    Entry: main
+DispatchParameters:
+  DispatchGroupCount: [64, 1, 1]
+Buffers:
+  - Name: Image
+    Format: Float32
+    FillSize: 16777216 # 4096 x 1024
+  - Name: GroupStats
+    Format: Float32
+    Channels: 4
+    FillSize: 1024 # 64 groups
+  - Name: ExpectedGroupStats
+    Format: Float32
+    Channels: 4
+    Data: [
+      0.500968516, 0.253590941, 1.69226678e-05, 0,
+      0.500173986, 0.252787739, 1.75079331e-05, 0,
+      0.50123632, 0.253784001, 1.67291473e-05, 0,
+      0.500143945, 0.252592772, 1.60466225e-05, 0,
+      0.500338614, 0.252946019, 1.69571922e-05, 0,
+      0.499710917, 0.252281219, 1.65601523e-05, 0,
+      0.500157237, 0.252827317, 1.69926789e-05, 0,
+      0.499194652, 0.251829356, 1.63177483e-05, 0,
+      0.500717163, 0.253403127, 1.67790076e-05, 0,
+      0.499397278, 0.252077907, 1.6923459e-05, 0,
+      0.499780059, 0.252295464, 1.59567589e-05, 0,
+      0.50086242, 0.253368795, 1.67027029e-05, 0,
+      0.498996615, 0.251579016, 1.67073213e-05, 0,
+      0.499696046, 0.25229165, 1.62628166e-05, 0,
+      0.500695109, 0.253315061, 1.6608421e-05, 0,
+      0.499541819, 0.252092034, 1.65795282e-05, 0,
+      0.500650764, 0.253164858, 1.68790157e-05, 0,
+      0.498651385, 0.251273245, 1.64265657e-05, 0,
+      0.500626147, 0.25321117, 1.66263235e-05, 0,
+      0.501744747, 0.254258245, 1.70826897e-05, 0,
+      0.499860615, 0.25243324, 1.64659559e-05, 0,
+      0.500228345, 0.25279668, 1.63415825e-05, 0,
+      0.499248683, 0.251784742, 1.64615558e-05, 0,
+      0.499927878, 0.252420753, 1.63950899e-05, 0,
+      0.501824319, 0.254376709, 1.63036784e-05, 0,
+      0.498764694, 0.251373231, 1.58191706e-05, 0,
+      0.498040676, 0.250572741, 1.65845267e-05, 0,
+      0.497446656, 0.24997212, 1.63211243e-05, 0,
+      0.500387669, 0.252994269, 1.68731767e-05, 0,
+      0.499017954, 0.251535088, 1.63261229e-05, 0,
+      0.498446584, 0.250944138, 1.65147376e-05, 0,
+      0.500650346, 0.253248662, 1.65191359e-05, 0,
+      0.499743938, 0.252339482, 1.61533007e-05, 0,
+      0.500146747, 0.252760828, 1.64387566e-05, 0,
+      0.500464141, 0.253144234, 1.70028216e-05, 0,
+      0.500602663, 0.253298581, 1.70529602e-05, 0,
+      0.500610709, 0.253248304, 1.69055747e-05, 0,
+      0.500073969, 0.252674192, 1.64259145e-05, 0,
+      0.499756962, 0.252321303, 1.64660451e-05, 0,
+      0.499630988, 0.252140164, 1.63482291e-05, 0,
+      0.499273151, 0.251986206, 1.68539973e-05, 0,
+      0.500775635, 0.25331077, 1.70152452e-05, 0,
+      0.501734674, 0.254368842, 1.69358009e-05, 0,
+      0.499700993, 0.252340943, 1.71131996e-05, 0,
+      0.499248922, 0.25184074, 1.65911133e-05, 0,
+      0.498606741, 0.251227349, 1.69126724e-05, 0,
+      0.500819266, 0.253371418, 1.65344918e-05, 0,
+      0.499464691, 0.252029151, 1.60321651e-05, 0,
+      0.500128806, 0.252747774, 1.64661196e-05, 0,
+      0.500464678, 0.25299418, 1.65802721e-05, 0,
+      0.500078559, 0.252594233, 1.63348759e-05, 0,
+      0.501670957, 0.254282981, 1.61014195e-05, 0,
+      0.50061059, 0.253167421, 1.67022881e-05, 0,
+      0.49961713, 0.25235039, 1.69959912e-05, 0,
+      0.500037253, 0.252512455, 1.64128342e-05, 0,
+      0.500591576, 0.25316143, 1.65805614e-05, 0,
+      0.499037594, 0.251648515, 1.74450142e-05, 0,
+      0.500297129, 0.252942055, 1.65824313e-05, 0,
+      0.500098109, 0.252664655, 1.69825926e-05, 0,
+      0.499542445, 0.252039313, 1.6577289e-05, 0,
+      0.499342948, 0.25189364, 1.6308024e-05, 0,
+      0.499066114, 0.251646996, 1.62421056e-05, 0,
+      0.498708695, 0.251232982, 1.66995396e-05, 0,
+      0.498302013, 0.250832438, 1.65438232e-05, 0
+    ]
+Results:
+  - Result: GroupStats
+    Rule: BufferFloatEpsilon
+    Epsilon: 0.00001
+    Actual: GroupStats
+    Expected: ExpectedGroupStats
+DescriptorSets:
+  - Resources:
+    - Name: Image
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 0
+        Space: 0
+      VulkanBinding:
+        Binding: 0
+    - Name: GroupStats
+      Kind: RWStructuredBuffer
+      DirectXBinding:
+        Register: 1
+        Space: 0
+      VulkanBinding:
+        Binding: 1
+...
+#--- end
+
+# RUN: split-file %s %t
+# RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
+# RUN: %offloader %t/pipeline.yaml %t.o

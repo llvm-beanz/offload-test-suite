@@ -24,7 +24,8 @@
 [[vk::binding(2)]] RWStructuredBuffer<float4> GroupStats : register(u1);
 
 groupshared float4 Tile[THREADS];
-groupshared float4 Partial[THREADS];
+groupshared float4 Partial0[THREADS];
+groupshared float4 Partial1[THREADS];
 
 uint Hash(uint X) {
   X ^= X >> 16;
@@ -42,19 +43,6 @@ float4 Body(uint B) {
   const uint H0 = Hash(B * 3), H1 = Hash(B * 3 + 1);
   return float4(float3(Unorm(H0), Unorm(H0 >> 16), Unorm(H1)) * 2.0 - 1.0,
                 0.5 + Unorm(H1 >> 16)) + In[B];
-}
-
-float4 GroupMean(float4 V, uint GIndex) {
-  Partial[GIndex] = V;
-  GroupMemoryBarrierWithGroupSync();
-  for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
-    if (GIndex < Stride)
-      Partial[GIndex] += Partial[GIndex + Stride];
-    GroupMemoryBarrierWithGroupSync();
-  }
-  const float4 Mean = Partial[0] / THREADS;
-  GroupMemoryBarrierWithGroupSync();
-  return Mean;
 }
 
 [numthreads(THREADS, 1, 1)]
@@ -83,11 +71,22 @@ void main(uint3 DTID : SV_DispatchThreadID, uint3 GroupID : SV_GroupID,
   Out[DTID.x * 2] = float4(NewPosition, Self.w);
   Out[DTID.x * 2 + 1] = float4(NewVelocity, 0);
 
-  const float4 S0 = GroupMean(float4(Accel, length(Accel)), GIndex);
-  const float4 S1 = GroupMean(float4(NewVelocity, dot(NewVelocity, NewVelocity) * 100.0), GIndex);
+  // One reduction for all the statistics: with a separate reduction for
+  // each, Clang's SPIR-V output currently fails spirv-val ("OpSelectionMerge
+  // must immediately precede either an OpBranchConditional or OpSwitch").
+  Partial0[GIndex] = float4(Accel, length(Accel));
+  Partial1[GIndex] = float4(NewVelocity, dot(NewVelocity, NewVelocity) * 100.0);
+  GroupMemoryBarrierWithGroupSync();
+  for (uint Stride = THREADS / 2; Stride > 0; Stride /= 2) {
+    if (GIndex < Stride) {
+      Partial0[GIndex] += Partial0[GIndex + Stride];
+      Partial1[GIndex] += Partial1[GIndex + Stride];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
   if (GIndex == 0) {
-    GroupStats[GroupID.x * 2] = S0;
-    GroupStats[GroupID.x * 2 + 1] = S1;
+    GroupStats[GroupID.x * 2] = Partial0[0] / THREADS;
+    GroupStats[GroupID.x * 2 + 1] = Partial1[0] / THREADS;
   }
 }
 

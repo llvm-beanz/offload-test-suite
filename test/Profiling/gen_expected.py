@@ -9,6 +9,10 @@ following each shader's algorithm, and writes them into the tests'
 FFT.test checks its own results in the shader, so it has nothing here.
 For ComputeSkinning.test it also generates the bone palette (an input).
 
+Tests named <Name>.naive.test and <Name>.optimized.test are pairs that compute
+the same thing, naively and hand-optimized. They get the same expected values,
+and --check also fails if they differ anywhere but their OPTIMIZED line.
+
 Usage:
   python3 gen_expected.py            # rewrite the .test files in place
   python3 gen_expected.py --check    # exit 1 if any .test file is stale
@@ -19,6 +23,7 @@ as an independent check of the formats.
 """
 
 import argparse
+import functools
 import pathlib
 import re
 import sys
@@ -948,6 +953,122 @@ def path_tracer():
     return {"ExpectedGroupMean": means.reshape(-1)}
 
 
+def sparse_matrix_multiply():
+    """Y = A * X for the padded-CSR matrix and 8 vectors, exactly, in integers."""
+    rows, cols, max_per_row, vectors = 65536, 65536, 192, 8
+    r = np.arange(rows, dtype=np.uint64)
+    length = (np.uint64(64) + (hash32(r) & np.uint64(127))).astype(np.int64)
+    base = ((hash32(np.arange(cols, dtype=np.uint64)) & np.uint64(15)).astype(np.int64) - 8)
+    y = np.zeros((rows, vectors), dtype=np.int64)
+    for first in range(0, rows, 2048):
+        block = np.arange(first, first + 2048)
+        k = (block[:, None] * max_per_row + np.arange(max_per_row)[None, :]).astype(np.uint64)
+        col = (hash32(k * np.uint64(2)) % np.uint64(cols)).astype(np.int64)
+        a = (hash32(k * np.uint64(2) + np.uint64(1)) & np.uint64(15)).astype(np.int64) - 8
+        a = np.where(np.arange(max_per_row)[None, :] < length[block, None], a, 0)
+        x = base[col][..., None] + (np.arange(vectors) - 4)[None, None, :]   # (rows, max, vectors)
+        y[block] = (a[..., None] * x).sum(1)
+    assert np.abs(y).max() < (1 << 24), "sums must be exact in float"
+    index = np.arange(rows * vectors, dtype=np.uint64)
+    terms = ((y.reshape(-1) & 0xFFFFFFFF).astype(np.uint64) * hash32(index ^ np.uint64(0x9E3779B9))) & M32
+    return {"ExpectedGroupHash": wrap_sum(terms.reshape(rows // 64, -1), axis=1)}
+
+
+def particle_substeps():
+    """The particles' symplectic Euler steps, in float64."""
+    particles, threads, substeps, dt, floor_k = 131072, 256, 1024, 1.0 / 256.0, 200.0
+    i = np.arange(particles, dtype=np.uint64)
+    h0, h1, h2, h3 = (hash32(i * np.uint64(4) + np.uint64(k)) for k in range(4))
+    un = lambda x: (x & np.uint64(0xFFFF)).astype(np.float64) / 65536.0
+    pos = np.stack([un(h0), un(h0 >> np.uint64(16)), un(h1)], -1) * 2 - 1
+    vel = np.stack([un(h1 >> np.uint64(16)), un(h2), un(h2 >> np.uint64(16))], -1) - 0.5
+    anchor = pos * 0.5 + [0.0, 0.5, 0.0]
+    stiffness = (4.0 + 8.0 * un(h3))[:, None]
+    drag = (0.05 + 0.15 * un(h3 >> np.uint64(16)))[:, None]
+    mass = (0.5 + un(h0 ^ h3))[:, None]
+    gravity = np.array([0.0, -9.8, 0.0])
+    for _ in range(substeps):
+        force = gravity * mass + stiffness * (anchor - pos)
+        force -= drag * np.linalg.norm(vel, axis=1, keepdims=True) * vel
+        force[:, 1] += floor_k * np.maximum(0.0, -1.0 - pos[:, 1])
+        vel = vel + force / mass * dt
+        pos = pos + vel * dt
+    stats = np.stack([np.concatenate([pos, (pos ** 2).sum(1, keepdims=True)], 1),
+                      np.concatenate([vel, (vel ** 2).sum(1, keepdims=True)], 1)], 1)
+    print(f"  particles: {np.mean(pos[:, 1] < -1.0):.1%} below the floor at the end, "
+          f"mean speed {np.linalg.norm(vel, axis=1).mean():.2f}", file=sys.stderr)
+    return {"ExpectedGroupStats": stats.reshape(particles // threads, threads, 2, 4).mean(1).reshape(-1)}
+
+
+def recursive_filter():
+    """The column filter's passes, in float64, all columns at once."""
+    width, height, threads, passes, a = 4096, 1024, 64, 4, 0.25
+    pixel = np.arange(width * height, dtype=np.uint64).reshape(height, width)
+    img = (hash32(pixel) & np.uint64(255)).astype(np.float64) / 255.0
+    for _ in range(passes):
+        for y in range(1, height):
+            img[y] = a * img[y] + (1 - a) * img[y - 1]
+        for y in range(height - 2, -1, -1):
+            img[y] = a * img[y] + (1 - a) * img[y + 1]
+    above = np.concatenate([img[:1], img[:-1]])
+    terms = np.stack([img, img * img, (img - above) ** 2, np.zeros_like(img)], -1)  # (y, x, 4)
+    stats = terms.reshape(height, width // threads, threads, 4).mean((0, 2))  # (group, 4)
+    return {"ExpectedGroupStats": stats.reshape(-1)}
+
+
+def bvh_traversal():
+    """Closest hits by testing every ray against every sphere, in float64."""
+    size, group, levels, far = 512, 16, 15, 100.0
+    p = np.arange(1 << levels, dtype=np.uint64)
+    compact = lambda v: sum(((v >> np.uint64(3 * b)) & np.uint64(1)) << np.uint64(b) for b in range(5))
+    cell = np.stack([compact(p), compact(p >> np.uint64(1)), compact(p >> np.uint64(2))], -1).astype(np.float64)
+    h0, h1 = hash32(p * np.uint64(2)), hash32(p * np.uint64(2) + np.uint64(1))
+    un = lambda x: (x & np.uint64(0xFFFF)).astype(np.float64) / 65536.0
+    centre = cell + 0.5 + (np.stack([un(h0), un(h0 >> np.uint64(16)), un(h1)], -1) - 0.5) * 0.3
+    radius = np.where((h1 >> np.uint64(30)) == 0, 0.15 + 0.2 * un(h1 >> np.uint64(16)), 0.0)
+    occupied = radius > 0
+    prims, centre, radius = np.nonzero(occupied)[0], centre[occupied], radius[occupied]
+
+    def normalize(v):
+        return v / np.linalg.norm(v, axis=-1, keepdims=True)
+    origin = np.array([16.0, 22.0, -26.0])
+    forward = normalize(np.array([16.0, 15.0, 16.0]) - origin)
+    right = normalize(np.cross([0.0, 1.0, 0.0], forward))
+    up = np.cross(forward, right)
+    y, x = np.mgrid[0:size, 0:size].astype(np.float64)
+    u, v = (x + 0.5) / size * 2 - 1, -((y + 0.5) / size * 2 - 1)
+    d = normalize(forward * 1.4 + right * u[..., None] + up * v[..., None]).reshape(-1, 3)
+
+    oc = origin - centre                                   # (spheres, 3)
+    oc2 = (oc * oc).sum(1)
+    best_t = np.full(len(d), far)
+    best = np.full(len(d), -1)
+    margin = np.full(len(d), np.inf)  # how close the closest hit came to being a different one
+    for first in range(0, len(d), 2048):
+        b = d[first:first + 2048] @ oc.T                     # (rays, spheres)
+        disc = radius ** 2 - (oc2 - b * b)  # radius^2 - squared distance from the ray
+        with np.errstate(invalid="ignore"):
+            t = np.where(disc > 0, -b - np.sqrt(np.maximum(disc, 0)), np.inf)
+        t = np.where(t > 0, t, np.inf)
+        i = np.argmin(t, axis=1)
+        ti = t[np.arange(len(i)), i]
+        hit = ti < far
+        best_t[first:first + 2048] = np.where(hit, ti, far)
+        best[first:first + 2048] = np.where(hit, i, -1)
+        # Rays that pass within float error of a sphere's edge, nearer than the closest hit.
+        near = np.where((np.abs(disc) < 1e-4) & (-b < ti[:, None] + 1.0), np.abs(disc), np.inf)
+        margin[first:first + 2048] = near.min(axis=1)
+    hit = best >= 0
+    point_y = origin[1] + d[:, 1] * best_t
+    normal_y = np.where(hit, (point_y - centre[np.maximum(best, 0), 1]) / radius[np.maximum(best, 0)], 0.0)
+    out = np.stack([hit.astype(np.float64), np.where(hit, best_t / 32.0, 0.0), normal_y, np.zeros(len(d))], -1)
+    g = size // group
+    stats = out.reshape(g, group, g, group, 4).transpose(0, 2, 1, 3, 4).reshape(g * g, -1, 4).mean(1)
+    print(f"  BVH: {hit.mean():.0%} of rays hit, {np.sum(margin < 1e-4)} pass within 1e-4 of a sphere's edge",
+          file=sys.stderr)
+    return {"ExpectedGroupStats": stats.reshape(-1)}
+
+
 TESTS = {
     "MatrixMultiply.test": matrix_multiply,
     "PrefixScan.test": prefix_scan,
@@ -968,6 +1089,19 @@ TESTS = {
     "RayMarchSDF.test": ray_march_sdf,
     "PathTracer.test": path_tracer,
 }
+
+# Tests that come as a naive and a hand-optimized version, which must compute the
+# same results and differ only in their OPTIMIZED line.
+PAIRS = {
+    "SparseMatrixMultiply": sparse_matrix_multiply,
+    "ParticleSubsteps": particle_substeps,
+    "RecursiveFilter": recursive_filter,
+    "BVHTraversal": bvh_traversal,
+}
+for _name, _compute in PAIRS.items():
+    _compute = functools.cache(_compute)
+    TESTS[f"{_name}.naive.test"] = _compute
+    TESTS[f"{_name}.optimized.test"] = _compute
 
 
 def format_data(values, indent="      ", per_line=8):
@@ -1006,6 +1140,16 @@ def main():
             stale = True
             if not args.check:
                 path.write_text(new)
+    drifted = False
+    for name in PAIRS:
+        naive = (HERE / f"{name}.naive.test").read_text()
+        optimized = (HERE / f"{name}.optimized.test").read_text()
+        if naive.replace("#define OPTIMIZED 0\n", "#define OPTIMIZED 1\n", 1) != optimized:
+            print(f"{name}.optimized.test should only differ from {name}.naive.test in its "
+                  "OPTIMIZED line", file=sys.stderr)
+            drifted = True
+    if drifted:
+        return 1
     if args.check and stale:
         print("expected values are out of date; run gen_expected.py", file=sys.stderr)
         return 1
