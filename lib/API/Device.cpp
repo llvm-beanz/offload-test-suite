@@ -97,6 +97,33 @@ SBTLayout offloadtest::computeSBTLayout(uint32_t IdentifierSize,
 
 Device::~Device() {}
 
+void Device::recordGPUTimings(llvm::ArrayRef<uint64_t> Ticks, double Frequency,
+                              uint32_t ValidBits) {
+  LastGPUTimings.reset();
+  constexpr size_t Count = static_cast<size_t>(GPUTimestamp::Count);
+  if (Ticks.size() != Count || Frequency <= 0 || ValidBits == 0)
+    return;
+  const uint64_t Mask =
+      ValidBits >= 64 ? ~uint64_t(0) : ((uint64_t(1) << ValidBits) - 1);
+  // Unsigned subtraction under the mask copes with one wrap of the counter.
+  auto Span = [&](GPUTimestamp From, GPUTimestamp To) {
+    const uint64_t Delta =
+        (Ticks[static_cast<size_t>(To)] - Ticks[static_cast<size_t>(From)]) &
+        Mask;
+    return static_cast<double>(Delta) * 1e6 / Frequency;
+  };
+  GPUTimings T;
+  T.Frequency = Frequency;
+  T.SpansUs.push_back(
+      {"Setup", Span(GPUTimestamp::Start, GPUTimestamp::ExecuteBegin)});
+  T.SpansUs.push_back(
+      {"Execute", Span(GPUTimestamp::ExecuteBegin, GPUTimestamp::ExecuteEnd)});
+  T.SpansUs.push_back(
+      {"Readback", Span(GPUTimestamp::ExecuteEnd, GPUTimestamp::End)});
+  T.SpansUs.push_back({"Total", Span(GPUTimestamp::Start, GPUTimestamp::End)});
+  LastGPUTimings = std::move(T);
+}
+
 llvm::Expected<llvm::SmallVector<std::unique_ptr<Device>>>
 offloadtest::initializeDevices(const DeviceConfig Config) {
   const llvm::TimeTraceScope Scope("InitializeDevices");

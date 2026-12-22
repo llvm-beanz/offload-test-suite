@@ -3226,12 +3226,39 @@ public:
         return Err;
     }
 
+    // Metal gives the GPU start and end time of a whole command buffer, so
+    // only the total span is reported. Keep the command buffer alive until
+    // those are read.
+    LastGPUTimings.reset();
+    MTL::CommandBuffer *TimedCB = nullptr;
+    if (CollectGPUTimings) {
+      TimedCB = llvm::cast<MTLCommandBuffer>(*IS.CB).CmdBuffer;
+      TimedCB->retain();
+    }
+    auto ReleaseTimedCB = llvm::scope_exit([&]() {
+      if (TimedCB)
+        TimedCB->release();
+    });
+
     auto SubmitResult = GraphicsQueue.submit(std::move(IS.CB));
     if (!SubmitResult)
       return SubmitResult.takeError();
 
     if (auto Err = SubmitResult->waitForCompletion())
       return Err;
+
+    if (TimedCB) {
+      // The fence can signal a moment before the command buffer's status
+      // and times are updated.
+      TimedCB->waitUntilCompleted();
+      const double Start = TimedCB->GPUStartTime();
+      const double End = TimedCB->GPUEndTime();
+      if (End > Start && Start > 0) {
+        GPUTimings T;
+        T.SpansUs.push_back({"Total", (End - Start) * 1e6});
+        LastGPUTimings = std::move(T);
+      }
+    }
 
     if (auto Err = copyBack(P, IS))
       return Err;

@@ -47,7 +47,7 @@ public:
   void setRoot32BitConstant(uint32_t Index, uint32_t SrcData,
                             uint32_t DestOffsetIn32BitValues) const;
   void setRoot32BitConstants(uint32_t Index, uint32_t Num32BitValuesToSet,
-                             const void *pSrcData,
+                             const void *SrcData,
                              uint32_t DestOffsetIn32BitValues) const;
 
   // Binds CBV/SRV/UAV resource via GPU address or resource ID to the argument

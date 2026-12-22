@@ -22,6 +22,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/Regex.h"
@@ -76,6 +77,12 @@ static cl::opt<std::string>
               cl::desc("Write a time trace to the specified file"),
               cl::value_desc("filename"));
 
+static cl::opt<std::string> GPUTimingsFile(
+    "gpu-timings",
+    cl::desc("Measure GPU time with timestamp queries and write it as JSON to "
+             "the specified file (kept out of the -time-trace output)"),
+    cl::value_desc("filename"));
+
 static cl::opt<std::string> ShaderAnalyzer(
     "shader-analyzer",
     cl::desc("Analyze each shader binary and write <input>.stats.json"),
@@ -92,6 +99,39 @@ readFile(const std::string &Path) {
 }
 
 static Error run();
+
+// The spans are named after the GPUTimestamp points that bound them: Setup
+// (uploads and acceleration-structure builds), Execute (the dispatch, draw or
+// ray dispatch), Readback (copies back to the host) and Total. A backend that
+// can only time the whole submission reports just Total.
+static Error writeGPUTimings(const Device &D) {
+  std::error_code EC;
+  raw_fd_ostream OS(GPUTimingsFile, EC, sys::fs::OF_Text);
+  if (EC)
+    return createFileError(GPUTimingsFile, EC);
+  const std::optional<GPUTimings> &T = D.getGPUTimings();
+  json::OStream J(OS, 2);
+  J.object([&] {
+    J.attribute("version", 1);
+    J.attribute("api", D.getAPIName());
+    J.attribute("device", D.getDescription());
+    J.attribute("driver_version", D.getDriverVersion());
+    J.attribute("pipeline", InputPipeline);
+    J.attribute("supported", T.has_value());
+    if (T && T->Frequency > 0)
+      J.attribute("timestamp_frequency_hz", T->Frequency);
+    J.attributeObject("spans_us", [&] {
+      if (T)
+        for (const auto &[Name, Us] : T->SpansUs)
+          J.attribute(Name, Us);
+    });
+  });
+  OS << "\n";
+  if (!T)
+    errs() << "warning: " << D.getAPIName()
+           << " did not report GPU timings for this device.\n";
+  return Error::success();
+}
 
 int main(int ArgC, char **ArgV) {
   const InitLLVM X(ArgC, ArgV);
@@ -243,6 +283,7 @@ static Error run() {
     if (!AdapterRegex.empty() &&
         !matchesRegexIgnoreCase(D->getDescription(), AdapterRegex))
       continue;
+    D->setCollectGPUTimings(!GPUTimingsFile.empty());
     {
       const TimeTraceScope Scope("ExecuteProgram", [&] {
         return (D->getAPIName() + ": " + D->getDescription()).str();
@@ -250,6 +291,9 @@ static Error run() {
       if (Error Err = D->executeProgram(PipelineDesc))
         return Err;
     }
+    if (!GPUTimingsFile.empty())
+      if (Error Err = writeGPUTimings(*D))
+        return Err;
 
     // check the results
     {

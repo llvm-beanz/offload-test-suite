@@ -27,6 +27,7 @@
 #include "Support/Pipeline.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/iterator_range.h"
@@ -50,6 +51,27 @@ struct Pipeline;
 struct DeviceConfig {
   bool EnableDebugLayer = false;
   bool EnableValidationLayer = false;
+};
+
+/// The points in one executeProgram call where a backend writes a GPU
+/// timestamp. Consecutive points bound the spans that GPUTimings reports.
+enum class GPUTimestamp : uint32_t {
+  Start,        // First command in the execution command buffer.
+  ExecuteBegin, // Just before the dispatch, draw or ray dispatch.
+  ExecuteEnd,   // Once that work has finished.
+  End,          // Last command, after the copies back to the host.
+  Count
+};
+
+/// GPU time spent on the parts of one executeProgram call, measured with the
+/// API's timestamp queries. This is kept apart from the CPU time trace, whose
+/// clock it does not share.
+struct GPUTimings {
+  /// Timestamp ticks per second.
+  double Frequency = 0;
+  /// Named spans in microseconds, in the order they happened. "Total" covers
+  /// everything the timestamps bracket.
+  llvm::SmallVector<std::pair<std::string, double>, 4> SpansUs;
 };
 
 struct InputLayoutDesc {
@@ -317,6 +339,16 @@ protected:
   std::string GPUGeneration;
   uint16_t FamilyPrefix = 0;
 
+  // Set with setCollectGPUTimings. Backends that support timestamps record
+  // them in executeProgram when this is on and call recordGPUTimings.
+  bool CollectGPUTimings = false;
+  std::optional<GPUTimings> LastGPUTimings;
+
+  /// Fill LastGPUTimings from one tick value per GPUTimestamp, in order.
+  /// \p ValidBits is how many low bits of each tick the hardware writes.
+  void recordGPUTimings(llvm::ArrayRef<uint64_t> Ticks, double Frequency,
+                        uint32_t ValidBits = 64);
+
 public:
   virtual const Capabilities &getCapabilities() = 0;
   virtual llvm::StringRef getAPIName() const = 0;
@@ -411,6 +443,14 @@ public:
   llvm::StringRef getDriverVersion() const { return DriverVersion; }
   llvm::StringRef getGPUGeneration() const { return GPUGeneration; }
   uint16_t getFamilyPrefix() const { return FamilyPrefix; }
+
+  /// Ask executeProgram to measure GPU time with timestamp queries.
+  void setCollectGPUTimings(bool Collect) { CollectGPUTimings = Collect; }
+  /// The GPU timings from the last executeProgram call, if the backend could
+  /// measure them.
+  const std::optional<GPUTimings> &getGPUTimings() const {
+    return LastGPUTimings;
+  }
 };
 
 llvm::Error
