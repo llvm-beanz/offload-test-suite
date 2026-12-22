@@ -1241,6 +1241,13 @@ DescriptorSets:
 ...
 #--- end
 
+# Bug: TODO file an issue: Clang's DXIL fails validation ("Instructions must
+# be of an allowed type", "ExtractValue should only be used on dxil struct
+# types and cmpxchg"): sin and cos of the same value are combined into
+# llvm.sincos, and the DXIL backend lowers that to separate sin and cos ops
+# but leaves insertvalue and extractvalue on a { float, float }.
+# XFAIL: Clang && DirectX
+
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
 # RUN: %offloader %t/pipeline.yaml %t.o

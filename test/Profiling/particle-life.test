@@ -52,6 +52,12 @@ uint float_to_abgr(float3 rgb);
 void main(uint3 dispatch_thread_id : SV_DispatchThreadID) {
     uint particle_id = dispatch_thread_id.x;
 
+    // The dispatch has more threads than particles. Without this, the others
+    // read and write past the end of the buffers, which D3D12 drops but
+    // Vulkan's robust buffer access may redirect onto real particles.
+    if (particle_id >= NumParticles)
+        return;
+
     Particle particle = OldParticles[particle_id];
 
     // Accumulate forces

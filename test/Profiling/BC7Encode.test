@@ -360,6 +360,11 @@ DescriptorSets:
 ...
 #--- end
 
+# Bug: TODO file an issue: Clang's DXIL fails validation ("Pointer type
+# bitcast must be have same size"), with bitcasts of i32* to i64*, probably
+# from copying or clearing local uint arrays with 64-bit accesses.
+# XFAIL: Clang && DirectX
+
 # Bug: TODO file an issue: Clang's SPIR-V backend crashes with "Cannot lower a
 # pointer cast without equal-width numeric types for Logical SPIR-V" on loops
 # that read groupshared memory or local arrays at addresses stepping by a

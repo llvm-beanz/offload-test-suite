@@ -8987,6 +8987,22 @@ DescriptorSets:
 ...
 #--- end
 
+# Bug: TODO file an issue: Clang's DXIL fails validation ("Instructions must
+# be of an allowed type", "ExtractValue should only be used on dxil struct
+# types and cmpxchg"): sin and cos of the same value are combined into
+# llvm.sincos, and the DXIL backend lowers that to separate sin and cos ops
+# but leaves insertvalue and extractvalue on a { float, float }.
+# XFAIL: Clang && DirectX
+
+# Bug: TODO file an issue: Clang's SPIR-V fails spirv-val. UberShader.test
+# fails with "Expected input to have the same dimension as Result Type:
+# ConvertSToF": pow(abs(N), (float3)4.0) becomes an integer power, and the
+# SPIR-V backend converts the scalar exponent straight to a float3.
+# UberShader.large.test fails with "variables can only allocate a storage
+# buffer pointer if the VariablePointersStorageBuffer capability is
+# declared", for a function-local variable holding a pointer into Params.
+# XFAIL: Clang && Vulkan
+
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_0 -Fo %t/full.o %t/source.hlsl
 # RUN: %offloader %t/full.yaml %t/full.o

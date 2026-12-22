@@ -253,6 +253,12 @@ DescriptorSets:
 ...
 #--- end
 
+# Bug: TODO file an issue: Clang's SPIR-V fails spirv-val ("Capability Linkage
+# is not allowed by Vulkan 1.3"): the rotate in Rotr becomes llvm.fshl, which
+# the SPIR-V backend lowers to a helper function (spirv.llvm_fshl_i32) marked
+# for export.
+# XFAIL: Clang && Vulkan
+
 # RUN: split-file %s %t
 # RUN: %dxc_target -T cs_6_0 -Fo %t.o %t/source.hlsl
 # RUN: %offloader %t/pipeline.yaml %t.o
