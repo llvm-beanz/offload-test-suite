@@ -1422,6 +1422,14 @@ public:
   bool DisablePipelineCache = false;
   bool PipelineCacheDisabled = false;
 
+  // Timestamp queries for the executeProgram call in progress, when GPU
+  // timings were asked for.
+  struct TimestampQueries {
+    ComPtr<ID3D12QueryHeap> Heap;
+    ComPtr<ID3D12Resource> Readback;
+  };
+  std::optional<TimestampQueries> Timestamps;
+
   DXDevice(ComPtr<IDXCoreAdapter> A, ComPtr<ID3D12DeviceX> D, DXQueue Q,
            DescriptorAllocator RTVAllocator, DescriptorAllocator DSVAllocator,
            DescriptorAllocator CSUAllocator,
@@ -1477,6 +1485,79 @@ public:
       D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS |
       D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED |
       D3D12_SHADER_CACHE_KIND_FLAG_APPLICATION_MANAGED;
+
+  llvm::Error createTimestampQueries() {
+    Timestamps.reset();
+    if (!CollectGPUTimings)
+      return llvm::Error::success();
+    constexpr uint32_t Count = static_cast<uint32_t>(GPUTimestamp::Count);
+    TimestampQueries Q;
+    D3D12_QUERY_HEAP_DESC HeapDesc = {};
+    HeapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    HeapDesc.Count = Count;
+    if (auto Err = HR::toError(
+            Device->CreateQueryHeap(&HeapDesc, IID_PPV_ARGS(&Q.Heap)),
+            "Failed to create the timestamp query heap."))
+      return Err;
+    const D3D12_HEAP_PROPERTIES HeapProps =
+        CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+    const D3D12_RESOURCE_DESC BufferDesc =
+        CD3DX12_RESOURCE_DESC::Buffer(Count * sizeof(uint64_t));
+    if (auto Err =
+            HR::toError(Device->CreateCommittedResource(
+                            &HeapProps, D3D12_HEAP_FLAG_NONE, &BufferDesc,
+                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                            IID_PPV_ARGS(&Q.Readback)),
+                        "Failed to create the timestamp readback buffer."))
+      return Err;
+    Timestamps = std::move(Q);
+    return llvm::Error::success();
+  }
+
+  // Flush pending barriers first, so the timestamp follows the work they wait
+  // for rather than landing ahead of it.
+  void writeTimestamp(offloadtest::CommandBuffer &CB, GPUTimestamp Point) {
+    if (!Timestamps)
+      return;
+    auto &DXCB = llvm::cast<DXCommandBuffer>(CB);
+    DXCB.flushBarrier();
+    DXCB.CmdList->EndQuery(Timestamps->Heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                           static_cast<uint32_t>(Point));
+  }
+
+  void resolveTimestamps(offloadtest::CommandBuffer &CB) {
+    if (!Timestamps)
+      return;
+    auto &DXCB = llvm::cast<DXCommandBuffer>(CB);
+    DXCB.CmdList->ResolveQueryData(Timestamps->Heap.Get(),
+                                   D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                                   static_cast<uint32_t>(GPUTimestamp::Count),
+                                   Timestamps->Readback.Get(), 0);
+  }
+
+  llvm::Error readTimestamps() {
+    if (!Timestamps)
+      return llvm::Error::success();
+    constexpr uint32_t Count = static_cast<uint32_t>(GPUTimestamp::Count);
+    uint64_t Frequency = 0;
+    if (auto Err =
+            HR::toError(GraphicsQueue.Queue->GetTimestampFrequency(&Frequency),
+                        "Failed to read the GPU timestamp frequency."))
+      return Err;
+    uint64_t Ticks[Count] = {};
+    void *Mapped = nullptr;
+    const D3D12_RANGE ReadRange = {0, Count * sizeof(uint64_t)};
+    if (auto Err =
+            HR::toError(Timestamps->Readback->Map(0, &ReadRange, &Mapped),
+                        "Failed to map the timestamp readback buffer."))
+      return Err;
+    memcpy(Ticks, Mapped, sizeof(Ticks));
+    const D3D12_RANGE NoWrite = {0, 0};
+    Timestamps->Readback->Unmap(0, &NoWrite);
+    Timestamps.reset();
+    recordGPUTimings(Ticks, static_cast<double>(Frequency));
+    return llvm::Error::success();
+  }
 
   // Done here rather than when the device is created, since every adapter gets
   // a device even when another API runs the test.
@@ -3218,6 +3299,7 @@ public:
       }
     }
 
+    writeTimestamp(*IS.CB, GPUTimestamp::ExecuteBegin);
     {
       auto EncoderOrErr = IS.CB->createComputeEncoder();
       if (!EncoderOrErr)
@@ -3239,6 +3321,7 @@ public:
       }
       Encoder.endEncoding();
     }
+    writeTimestamp(*IS.CB, GPUTimestamp::ExecuteEnd);
 
     auto EncoderOrErr = IS.CB->createComputeEncoder();
     if (!EncoderOrErr)
@@ -3306,6 +3389,7 @@ public:
     BeginDesc.ColorAttachments.push_back(IS.RenderTarget.get());
     BeginDesc.DepthStencil = IS.DepthStencil.get();
 
+    writeTimestamp(*IS.CB, GPUTimestamp::ExecuteBegin);
     auto EncOrErr = IS.CB->createRenderEncoder(BeginDesc);
     if (!EncOrErr)
       return EncOrErr.takeError();
@@ -3337,6 +3421,7 @@ public:
     }
 
     Encoder.endEncoding();
+    writeTimestamp(*IS.CB, GPUTimestamp::ExecuteEnd);
 
     auto EncoderOrErr = IS.CB->createComputeEncoder();
     if (!EncoderOrErr)
@@ -3382,6 +3467,11 @@ public:
       return CBOrErr.takeError();
     State.CB = std::move(*CBOrErr);
     llvm::outs() << "Command buffer created.\n";
+
+    LastGPUTimings.reset();
+    if (auto Err = createTimestampQueries())
+      return Err;
+    writeTimestamp(*State.CB, GPUTimestamp::Start);
 
     if (auto Err = createResources(*this, P, State))
       return Err;
@@ -3590,11 +3680,16 @@ public:
       return llvm::createStringError("Pipeline was neither Compute nor Raster");
     }
 
+    writeTimestamp(*State.CB, GPUTimestamp::End);
+    resolveTimestamps(*State.CB);
+
     auto SubmitResult = GraphicsQueue.submit(std::move(State.CB));
     if (!SubmitResult)
       return SubmitResult.takeError();
     llvm::outs() << "Compute commands executed.\n";
     if (auto Err = SubmitResult->waitForCompletion())
+      return Err;
+    if (auto Err = readTimestamps())
       return Err;
     if (auto Err = readBack(*this, P, State))
       return Err;

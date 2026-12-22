@@ -5162,8 +5162,77 @@ public:
     }
   }
 
+  // Timestamp queries for the executeProgram call in progress, when GPU
+  // timings were asked for and the queue supports them.
+  VkQueryPool TimestampPool = VK_NULL_HANDLE;
+  uint32_t TimestampValidBits = 0;
+
+  llvm::Error createTimestampQueries(VkCommandBuffer CB) {
+    if (!CollectGPUTimings)
+      return llvm::Error::success();
+    uint32_t FamilyCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(PhysicalDevice, &FamilyCount,
+                                             nullptr);
+    llvm::SmallVector<VkQueueFamilyProperties> Families(FamilyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(PhysicalDevice, &FamilyCount,
+                                             Families.data());
+    if (GraphicsQueue.QueueFamilyIdx >= FamilyCount)
+      return llvm::Error::success();
+    TimestampValidBits =
+        Families[GraphicsQueue.QueueFamilyIdx].timestampValidBits;
+    if (TimestampValidBits == 0 || Props.limits.timestampPeriod <= 0) {
+      llvm::errs() << "warning: this queue does not support timestamps; no "
+                      "GPU timings will be written.\n";
+      return llvm::Error::success();
+    }
+    VkQueryPoolCreateInfo Info = {};
+    Info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    Info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    Info.queryCount = static_cast<uint32_t>(GPUTimestamp::Count);
+    if (auto Err = VK::toError(
+            vkCreateQueryPool(Device, &Info, nullptr, &TimestampPool),
+            "Could not create the timestamp query pool."))
+      return Err;
+    vkCmdResetQueryPool(CB, TimestampPool, 0, Info.queryCount);
+    return llvm::Error::success();
+  }
+
+  // Bottom of pipe: the timestamp is written once everything recorded before
+  // it has finished.
+  void writeTimestamp(VkCommandBuffer CB, GPUTimestamp Point) {
+    if (TimestampPool == VK_NULL_HANDLE)
+      return;
+    vkCmdWriteTimestamp(CB, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, TimestampPool,
+                        static_cast<uint32_t>(Point));
+  }
+
+  llvm::Error readTimestamps() {
+    if (TimestampPool == VK_NULL_HANDLE)
+      return llvm::Error::success();
+    constexpr uint32_t Count = static_cast<uint32_t>(GPUTimestamp::Count);
+    uint64_t Ticks[Count] = {};
+    if (auto Err =
+            VK::toError(vkGetQueryPoolResults(
+                            Device, TimestampPool, 0, Count, sizeof(Ticks),
+                            Ticks, sizeof(uint64_t),
+                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                        "Could not read the timestamp queries."))
+      return Err;
+    // timestampPeriod is nanoseconds per tick.
+    recordGPUTimings(Ticks, 1e9 / Props.limits.timestampPeriod,
+                     TimestampValidBits);
+    return llvm::Error::success();
+  }
+
+  void destroyTimestampQueries() {
+    if (TimestampPool != VK_NULL_HANDLE)
+      vkDestroyQueryPool(Device, TimestampPool, nullptr);
+    TimestampPool = VK_NULL_HANDLE;
+  }
+
   llvm::Error createCommands(Pipeline &P, InvocationState &IS) {
     const llvm::TimeTraceScope Scope("PrepareCommands", "Vulkan execution");
+    writeTimestamp(IS.CB->CmdBuffer, GPUTimestamp::Start);
     for (auto &R : IS.Resources)
       copyResourceDataToDevice(IS, R);
 
@@ -5186,6 +5255,7 @@ public:
                          Data.data());
     }
 
+    writeTimestamp(IS.CB->CmdBuffer, GPUTimestamp::ExecuteBegin);
     if (P.isCompute()) {
       auto EncoderOrErr = IS.CB->createComputeEncoder();
       if (!EncoderOrErr)
@@ -5197,6 +5267,7 @@ public:
               P.DispatchParameters.DispatchGroupCount[2]))
         return Err;
       Encoder.endEncoding();
+      writeTimestamp(IS.CB->CmdBuffer, GPUTimestamp::ExecuteEnd);
       llvm::outs() << "Dispatched compute shader: { "
                    << P.DispatchParameters.DispatchGroupCount[0] << ", "
                    << P.DispatchParameters.DispatchGroupCount[1] << ", "
@@ -5212,6 +5283,7 @@ public:
               P.DispatchParameters.DispatchGroupCount[2]))
         return Err;
       Encoder.endEncoding();
+      writeTimestamp(IS.CB->CmdBuffer, GPUTimestamp::ExecuteEnd);
       llvm::outs() << "DispatchRays: { "
                    << P.DispatchParameters.DispatchGroupCount[0] << ", "
                    << P.DispatchParameters.DispatchGroupCount[1] << ", "
@@ -5252,6 +5324,7 @@ public:
           return Err;
       }
       Encoder.endEncoding();
+      writeTimestamp(IS.CB->CmdBuffer, GPUTimestamp::ExecuteEnd);
 
       if (IS.ResolveTarget) {
         resolveMultisampledTexture(
@@ -5277,6 +5350,7 @@ public:
 
     for (auto &R : IS.Resources)
       copyResourceDataToHost(IS, R);
+    writeTimestamp(IS.CB->CmdBuffer, GPUTimestamp::End);
     return llvm::Error::success();
   }
 
@@ -5393,8 +5467,10 @@ public:
 
   llvm::Error executeProgram(Pipeline &P) override {
     InvocationState State;
+    LastGPUTimings.reset();
     auto CleanupState = llvm::scope_exit([&]() {
       cleanup(State);
+      destroyTimestampQueries();
       llvm::outs() << "Cleanup complete.\n";
     });
 
@@ -5658,6 +5734,8 @@ public:
     if (auto Err = createDescriptorSets(P, State))
       return Err;
     llvm::outs() << "Descriptor sets created.\n";
+    if (auto Err = createTimestampQueries(State.CB->CmdBuffer))
+      return Err;
     if (auto Err = createCommands(P, State))
       return Err;
     llvm::outs() << "Commands created.\n";
@@ -5669,6 +5747,8 @@ public:
       return DispatchResult.takeError();
     llvm::outs() << "Executed compute command buffer.\n";
     if (auto Err = DispatchResult->waitForCompletion())
+      return Err;
+    if (auto Err = readTimestamps())
       return Err;
     if (auto Err = readBackData(P, State))
       return Err;

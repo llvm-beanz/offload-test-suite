@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run a test command with its own time trace in the test's temporary directory."""
+"""Run a test command with its own time trace in the test's temporary directory.
+
+Runtime commands also write GPU timings next to the trace, in gpu_timings.json.
+"""
 
 import argparse
 import json
@@ -50,6 +53,15 @@ def main():
             os.makedirs(args.output_dir, exist_ok=True)
             trace_dir = tempfile.mkdtemp(prefix=args.kind + "-", dir=args.output_dir)
             command.append(option + "=" + os.path.join(trace_dir, "trace.json"))
+            # GPU timestamps go in a file of their own: they use the GPU's
+            # clock, which the CPU trace's hierarchy can't be mixed with.
+            if args.kind == "runtime" and not any(
+                arg.split("=", 1)[0] in ("-gpu-timings", "--gpu-timings")
+                for arg in command[1:]
+            ):
+                command.append(
+                    "-gpu-timings=" + os.path.join(trace_dir, "gpu_timings.json")
+                )
             metadata = {
                 "argv": command,
                 "cwd": os.getcwd(),
